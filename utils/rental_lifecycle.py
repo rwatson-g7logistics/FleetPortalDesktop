@@ -322,39 +322,51 @@ class ExtendRentalDialog(QDialog):
 
         self.accept()
 
-def check_and_auto_retire_rentals(db_manager, parent_widget=None) -> None:
+def check_and_auto_retire_rentals(db_manager, parent_widget=None) -> list:
     """
-    Scans cached vehicles for expired rental contracts (days_left <= 0).
-    Auto-retires matching units to FPD_Retired_Sheet and displays an interactive prompt.
+    Scans cached vehicles for expired return dates (return_date < current_date).
+    Auto-retires matching units to FPD_Retired_Sheet, displays an immediate
+    interactive restore prompt, and returns event records for the notification bell.
     """
     df = db_manager.get_all_vehicles()
     if df.empty:
-        return
+        return []
 
+    today = datetime.today().date()
     expired_units = []
-    for _, row in df.iterrows():
-        unit_type = str(row.get('unit_type', '')).strip()
-        prov = str(row.get('provider', '')).strip()
-        ret_date = str(row.get('return_date', '')).strip()
 
-        is_rental = (unit_type == 'Temp') or (prov in ["U-Haul", "Budget", "Enterprise", "LMR", "Hertz"])
-        if is_rental and ret_date:
-            compliance = evaluate_rental_compliance(ret_date)
-            if compliance['status'] == 'EXPIRED':
-                expired_units.append(dict(row))
+    for _, row in df.iterrows():
+        ret_date_str = str(row.get('return_date', '')).strip()
+        if not ret_date_str or ret_date_str in ['Unknown', 'Clear', 'OK', 'N/A', 'None']:
+            continue
+
+        clean_date = ret_date_str.split(' ')[0].strip()
+        parsed_date = None
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d"):
+            try:
+                parsed_date = datetime.strptime(clean_date, fmt).date()
+                break
+            except ValueError:
+                continue
+
+        if parsed_date and parsed_date < today:
+            expired_units.append((dict(row), clean_date))
 
     if not expired_units:
-        return
+        return []
 
-    # Process automated retirement for expired units
-    for unit in expired_units:
+    retirement_events = []
+    retired_units_payloads = []
+
+    for unit, clean_date in expired_units:
         vid = str(unit.get('vehicle_id', ''))
         raw_uid = str(unit.get('unit_id') or vid.split('_')[-1])
+        prov = str(unit.get('provider', 'Fleet'))
 
         retire_payload = {
             'vehicle_id': vid,
             'unit_id': raw_uid,
-            'provider': unit.get('provider', 'Temp'),
+            'provider': prov,
             'make': unit.get('make', ''),
             'model': unit.get('model', ''),
             'year': unit.get('year', ''),
@@ -362,40 +374,52 @@ def check_and_auto_retire_rentals(db_manager, parent_widget=None) -> None:
             'plate': unit.get('plate', ''),
             'state': unit.get('state', ''),
             'mileage': unit.get('mileage', 0),
-            'retired_date': datetime.now().strftime("%Y-%m-%d"),
-            'reason': "Rental Expired (Scheduled Return Date Reached)",
-            'notes': f"Auto-retired on scheduled return date ({unit.get('return_date')})",
+            'retired_date': today.strftime("%Y-%m-%d"),
+            'reason': f"Scheduled Return Expired ({clean_date})",
+            'notes': f"Auto-retired: return date {clean_date} is past current day {today.strftime('%Y-%m-%d')}.",
             'camera_uninstalled': 'No',
             'signature': "SYSTEM AUTO-RETIRE",
             'pave_link': ''
         }
 
-        # 1. Cloud migration: move to FPD_Retired_Sheet
-        retire_unit_cloud(vid, retire_payload)
+        cloud_ok, err = retire_unit_cloud(vid, retire_payload)
+        if not cloud_ok:
+            print(f"[AUTO-RETIRE CLOUD NOTICE] Unit {vid}: {err}")
 
-        # 2. Local database purge
         db_manager.retire_vehicle(vid)
+        retired_units_payloads.append(unit)
+        retirement_events.append({
+            'category': 'auto_retired',
+            'vehicle_id': vid,
+            'unit_id': raw_uid,
+            'provider': prov,
+            'date': clean_date,
+            'is_retired': True,
+            'unit_data': unit,
+            'message': f"🚫 Unit {raw_uid} ({prov}) auto-retired — Return date ({clean_date}) expired. (Click to Restore)"
+        })
 
-    # Display interactive popup with option to immediately extend/restore
-    unit_ids_str = ", ".join([str(u.get('unit_id') or u.get('vehicle_id')) for u in expired_units])
-    
+    unit_ids_str = ", ".join([str(u.get('unit_id') or u.get('vehicle_id')) for u in retired_units_payloads])
+
     msg_box = QMessageBox(parent_widget)
-    msg_box.setWindowTitle("Scheduled Rental Auto-Retirement")
+    msg_box.setWindowTitle("Scheduled Return Auto-Retirement")
     msg_box.setIcon(QMessageBox.Icon.Warning)
     msg_box.setStyleSheet("background-color: #1E1E2E; color: #CDD6F4;")
     msg_box.setText(
-        f"<b>⚠️ Rental Units Reached Scheduled Return Date:</b><br><br>"
-        f"The following units have been automatically moved to <b>FPD_Retired_Sheet</b>:<br>"
+        f"<b>⚠️ Units Reached Scheduled Return Date:</b><br><br>"
+        f"The following unit(s) were past their return date and moved to <b>FPD_Retired_Sheet</b>:<br>"
         f"<span style='color: #F38BA8; font-weight: bold;'>{unit_ids_str}</span><br><br>"
-        f"To cancel retirement and restore any unit to the active fleet, click <b>Extend Rental</b> below."
+        f"To restore active status and enter an updated return date, click <b>Extend / Cancel Retirement</b> below."
     )
     btn_extend = msg_box.addButton("🔄 Extend / Cancel Retirement", QMessageBox.ButtonRole.ActionRole)
-    btn_ok = msg_box.addButton("Acknowledge", QMessageBox.ButtonRole.AcceptRole)
-
+    msg_box.addButton("Acknowledge", QMessageBox.ButtonRole.AcceptRole)
     msg_box.exec()
 
     if msg_box.clickedButton() == btn_extend:
-        # Open extension dialog for the first expired unit
-        target_unit = expired_units[0]
-        dlg = ExtendRentalDialog(db_manager, target_unit, is_retired=True, parent=parent_widget)
-        dlg.exec()
+        for u in retired_units_payloads:
+            dlg = ExtendRentalDialog(db_manager, u, is_retired=True, parent=parent_widget)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                u_vid = str(u.get('vehicle_id', ''))
+                retirement_events = [ev for ev in retirement_events if ev.get('vehicle_id') != u_vid]
+
+    return retirement_events

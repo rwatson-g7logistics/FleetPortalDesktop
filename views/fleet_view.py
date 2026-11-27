@@ -740,6 +740,18 @@ class FleetView(QWidget):
 
         main_layout.addLayout(header_layout)
 
+        self.btn_bell = QPushButton("🔔")
+        self.btn_bell.setFixedHeight(35)
+        self.btn_bell.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_bell.clicked.connect(self.show_notification_menu)
+        header_layout.addWidget(self.btn_bell)
+
+        self.new_notifications = []
+        self.notification_history = []
+        self.acknowledged_alert_keys = set()
+        self.is_bell_illuminated = False
+        self.set_bell_dull()
+
         # --- 1B. KPI TELEMETRY BANNER ---
         kpi_frame = QFrame()
         kpi_frame.setStyleSheet("background-color: #181825; border: 1px solid #313244; border-radius: 8px;")
@@ -830,12 +842,158 @@ class FleetView(QWidget):
         main_layout.addWidget(self.table)
         self.table.cellClicked.connect(self.handle_cell_click)
 
+    def set_bell_dull(self) -> None:
+     self.is_bell_illuminated = False
+     self.btn_bell.setText("🔔")
+     self.btn_bell.setStyleSheet("""
+         QPushButton { background-color: #181825; color: #585B70; border: 1px solid #313244; border-radius: 6px; padding: 0 12px; font-size: 14px; }
+         QPushButton:hover { background-color: #313244; color: #CDD6F4; }
+     """)
+
+    def set_bell_illuminated(self, count: int) -> None:
+        self.is_bell_illuminated = True
+        self.btn_bell.setText(f"🔔 ({count})")
+        self.btn_bell.setStyleSheet("""
+            QPushButton { background-color: #313244; color: #F9E2AF; border: 2px solid #F9E2AF; border-radius: 6px; padding: 0 12px; font-weight: bold; font-size: 13px; }
+            QPushButton:hover { background-color: #F9E2AF; color: #11111B; }
+        """)
+
+    def show_notification_menu(self) -> None:
+        from PySide6.QtWidgets import QMenu
+        from PySide6.QtGui import QAction
+
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu { background-color: #181825; color: #CDD6F4; border: 1px solid #45475A; border-radius: 8px; padding: 6px; }
+            QMenu::item { padding: 8px 16px; border-radius: 4px; font-size: 12px; }
+            QMenu::item:selected { background-color: #313244; color: #89B4FA; }
+            QMenu::separator { height: 1px; background-color: #313244; margin: 4px 8px; }
+        """)
+
+        if self.is_bell_illuminated:
+            hdr_action = QAction(f"🔔 New Notifications ({len(self.new_notifications)})", self)
+            hdr_action.setEnabled(False)
+            menu.addAction(hdr_action)
+            menu.addSeparator()
+            for alert in self.new_notifications:
+                act = QAction(alert['message'], self)
+                act.triggered.connect(lambda _, a=alert: self.handle_alert_action(a))
+                menu.addAction(act)
+            menu.addSeparator()
+            ack_action = QAction("🧹 Mark All as Read / Dim Bell", self)
+            ack_action.triggered.connect(self.acknowledge_alerts)
+            menu.addAction(ack_action)
+        else:
+            hdr_action = QAction("🔔 Recent Notifications (Last 10)", self)
+            hdr_action.setEnabled(False)
+            menu.addAction(hdr_action)
+            menu.addSeparator()
+            recent_10 = self.notification_history[:10]
+            if not recent_10:
+                empty_action = QAction("✅ No recent notifications on record", self)
+                empty_action.setEnabled(False)
+                menu.addAction(empty_action)
+            else:
+                for alert in recent_10:
+                    act = QAction(alert['message'], self)
+                    act.triggered.connect(lambda _, a=alert: self.handle_alert_action(a))
+                    menu.addAction(act)
+
+        menu.exec(self.btn_bell.mapToGlobal(self.btn_bell.rect().bottomLeft()))
+
+    def handle_alert_action(self, alert: dict) -> None:
+        vid = alert.get('vehicle_id')
+        if alert.get('is_retired', False):
+            target_data = alert.get('unit_data')
+            if not target_data and vid:
+                matches = self.vehicles_df[self.vehicles_df['vehicle_id'] == vid]
+                target_data = matches.iloc[0].to_dict() if not matches.empty else {'vehicle_id': vid}
+            if target_data:
+                dialog = ExtendRentalDialog(self.db, target_data, is_retired=True, parent=self)
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    if alert.get('key'):
+                        self.acknowledged_alert_keys.discard(alert['key'])
+                    self.refresh_data()
+                    self.data_mutated.emit()
+            return
+        if vid:
+            self.open_compliance_for_unit(vid)
+
+    def open_compliance_for_unit(self, vehicle_id: str) -> None:
+        matches = self.vehicles_df[self.vehicles_df['vehicle_id'] == vehicle_id]
+        if not matches.empty:
+            v_data = matches.iloc[0].to_dict()
+            dialog = ExtendRentalDialog(self.db, v_data, is_retired=False, parent=self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.refresh_data()
+                self.data_mutated.emit()
+
+    def acknowledge_alerts(self) -> None:
+        for a in self.new_notifications:
+            if a.get('key'):
+                self.acknowledged_alert_keys.add(a['key'])
+        self.new_notifications.clear()
+        self.set_bell_dull()
+
     def refresh_data(self) -> None:
-        """Runs automated lifecycle checks, loads vehicle records, and updates the table view."""
-        check_and_auto_retire_rentals(self.db, parent_widget=self)
+        retired_events = check_and_auto_retire_rentals(self.db, parent_widget=self)
         self.vehicles_df = self.db.get_all_vehicles()
         self.update_kpi_banner()
+        self.compile_active_alerts(retired_events)
         self.apply_filters()
+
+    def compile_active_alerts(self, retired_events: list) -> None:
+        current_alerts = []
+        today = datetime.today().date()
+
+        for rev in retired_events:
+            rev['key'] = f"retired_{rev['vehicle_id']}_{rev.get('date', '')}"
+            current_alerts.append(rev)
+
+        if not self.vehicles_df.empty:
+            for _, r in self.vehicles_df.iterrows():
+                vid = str(r.get('vehicle_id', ''))
+                uid = str(r.get('unit_id') or vid.split('_')[-1])
+                prov = str(r.get('provider', 'Fleet'))
+
+                for col_name, prefix, label in [
+                    ('return_date', 'return', 'Return'),
+                    ('registration', 'reg', 'Registration'),
+                    ('insurance', 'ins', 'Insurance')
+                ]:
+                    d_str = str(r.get(col_name, '')).split(' ')[0].strip()
+                    if d_str and d_str not in ['None', 'N/A', 'Clear', '', 'Unknown', 'OK']:
+                        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y"):
+                            try:
+                                parsed = datetime.strptime(d_str, fmt).date()
+                                delta = (parsed - today).days
+                                if col_name == 'return_date':
+                                    if delta == 0:
+                                        current_alerts.append({'key': f"return_today_{vid}_{d_str}", 'vehicle_id': vid, 'is_retired': False, 'message': f"🚨 Unit {uid} ({prov}) — Return Due TODAY ({d_str})"})
+                                    elif delta == 1:
+                                        current_alerts.append({'key': f"return_tmrw_{vid}_{d_str}", 'vehicle_id': vid, 'is_retired': False, 'message': f"⚠️ Unit {uid} ({prov}) — Return due tomorrow ({d_str})"})
+                                else:
+                                    if delta < 0:
+                                        current_alerts.append({'key': f"{prefix}_exp_{vid}_{d_str}", 'vehicle_id': vid, 'is_retired': False, 'message': f"🚨 Unit {uid} — {label} EXPIRED ({abs(delta)}d ago)"})
+                                    elif delta <= 7:
+                                        current_alerts.append({'key': f"{prefix}_warn_{vid}_{d_str}", 'vehicle_id': vid, 'is_retired': False, 'message': f"⚠️ Unit {uid} — {label} expiring in {delta}d"})
+                                break
+                            except ValueError:
+                                continue
+
+        existing_keys = {h.get('key') for h in self.notification_history}
+        for ca in reversed(current_alerts):
+            if ca.get('key') not in existing_keys:
+                self.notification_history.insert(0, ca)
+                existing_keys.add(ca.get('key'))
+        self.notification_history = self.notification_history[:50]
+
+        unack = [a for a in current_alerts if a.get('key') not in self.acknowledged_alert_keys]
+        self.new_notifications = unack
+        if unack:
+            self.set_bell_illuminated(len(unack))
+        else:
+            self.set_bell_dull()
 
     def update_kpi_banner(self) -> None:
         """Calculates live fleet health, camera compliance, and rental metrics."""

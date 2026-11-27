@@ -27,6 +27,7 @@ from utils.provider_sop import get_sop_for_provider
 from utils.qr_helper import export_grid_to_pdf, clean_vin
 from utils.rental_lifecycle import evaluate_rental_compliance
 from utils.profile_card_builder import build_specs_card, build_telemetry_card
+from utils.spell_checker import SpellCheckTextEdit
 from cloud_sync import upload_file_to_drive_sync, retire_unit_cloud
 from config import SUBFOLDER_PAVE
 
@@ -47,6 +48,9 @@ class RetireUnitDialog(QDialog):
         self.setFixedSize(540, 640)
         self.setStyleSheet("background-color: #1E1E2E; color: #CDD6F4;")
         self.init_ui()
+
+        self.txt_notes = SpellCheckTextEdit()
+        self.txt_notes.setPlaceholderText("Disposition details, insurance claim #, etc.")
 
     def init_ui(self) -> None:
         layout = QVBoxLayout(self)

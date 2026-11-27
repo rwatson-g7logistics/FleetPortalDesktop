@@ -28,6 +28,7 @@ from utils.qr_helper import export_grid_to_pdf, clean_vin
 from utils.rental_lifecycle import evaluate_rental_compliance
 from utils.profile_card_builder import build_specs_card, build_telemetry_card
 from utils.spell_checker import SpellCheckTextEdit
+from utils.fuel_card_manager import FuelCardDialog
 from cloud_sync import upload_file_to_drive_sync, retire_unit_cloud
 from config import SUBFOLDER_PAVE
 
@@ -362,6 +363,19 @@ class VehicleProfileView(QWidget):
         btn_qr.clicked.connect(self.print_single_qr)
         header_layout.addWidget(btn_qr)
 
+        # Fuel Card Assignment & Replacement Button
+        cur_card = str(self.vehicle_data.get('fuel_card_number', '') or '').strip()
+        btn_fuel_label = f"⛽ Card: {cur_card}" if cur_card else "⛽ Assign Fuel Card"
+        self.btn_fuel = QPushButton(btn_fuel_label)
+        self.btn_fuel.setFixedHeight(35)
+        self.btn_fuel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fuel.setStyleSheet(
+            "background-color: #313244; color: #F9E2AF; border: 1px solid #F9E2AF; "
+            "font-weight: bold; border-radius: 6px; padding: 0 14px;"
+        )
+        self.btn_fuel.clicked.connect(self.open_fuel_card_dialog)
+        header_layout.addWidget(self.btn_fuel)
+
         # One-Click PAVE Document Viewer (If Attached)
         pave_url = str(self.vehicle_data.get('pave_insp', '')).strip()
         if pave_url.startswith("http"):
@@ -424,6 +438,14 @@ class VehicleProfileView(QWidget):
         self.history_widget = MaintenanceHistoryWidget(self.db, self.vehicle_id, parent=self)
         main_layout.addWidget(self.history_widget, stretch=1)
 
+    def open_fuel_card_dialog(self) -> None:
+     """Opens the Fuel Card assignment/replacement modal and refreshes the button badge."""
+     dialog = FuelCardDialog(self.db, self.vehicle_data, parent=self)
+     if dialog.exec() == QDialog.DialogCode.Accepted:
+         self.load_data()
+         cur_card = str(self.vehicle_data.get('fuel_card_number', '') or '').strip()
+         self.btn_fuel.setText(f"⛽ Card: {cur_card}" if cur_card else "⛽ Assign Fuel Card")
+    
     def print_single_qr(self) -> None:
         """Generates and exports an isolated QR label for this specific vehicle."""
         vin = clean_vin(str(self.vehicle_data.get('vin', '')))

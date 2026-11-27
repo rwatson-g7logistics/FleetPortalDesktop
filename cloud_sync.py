@@ -132,6 +132,70 @@ def build_vehicle_id(provider: str, unit_id: str) -> str:
     clean_unit = str(unit_id).lstrip('0') or str(unit_id)
     return f"{clean_prov}_{clean_unit}"
 
+def _ensure_fuel_card_headers(ws) -> Tuple[int, int]:
+    """
+    Ensures 'Fuel_Card_Number' and 'Fuel_Card_Provider' exist in Row 1 of FPD_Master_Sheet.
+    Appends missing headers to the end of Row 1 and returns their 1-based column indices.
+    """
+    headers = ws.row_values(1)
+    norm_map = {h.strip().lower().replace(" ", "_"): idx + 1 for idx, h in enumerate(headers)}
+
+    num_col = norm_map.get("fuel_card_number")
+    prov_col = norm_map.get("fuel_card_provider")
+
+    if not num_col:
+        num_col = len(headers) + 1
+        ws.update_cell(1, num_col, "Fuel_Card_Number")
+        headers.append("Fuel_Card_Number")
+
+    if not prov_col:
+        prov_col = len(headers) + 1
+        ws.update_cell(1, prov_col, "Fuel_Card_Provider")
+        headers.append("Fuel_Card_Provider")
+
+    return num_col, prov_col
+
+
+def update_cloud_fuel_card(
+    vehicle_id: str,
+    fuel_card_number: str,
+    fuel_card_provider: str = ""
+) -> Tuple[bool, str]:
+    """
+    Updates active Fuel_Card_Number and Fuel_Card_Provider on a vehicle's row in FPD_Master_Sheet.
+    """
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing. Connect Google account in sidebar."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        worksheet, _ = get_or_create_fpd_sheet(service, client)
+        num_col, prov_col = _ensure_fuel_card_headers(worksheet)
+
+        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
+        all_rows = worksheet.get_all_values()
+        target_row_idx = None
+
+        for idx, row in enumerate(all_rows[1:], start=2):
+            if len(row) >= 2:
+                row_uid = str(row[0]).strip()
+                row_prov = str(row[1]).strip()
+                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
+                    target_row_idx = idx
+                    break
+
+        if not target_row_idx:
+            return False, f"Unit '{vehicle_id}' not found in {FPD_SHEET_NAME}."
+
+        worksheet.update_cell(target_row_idx, num_col, str(fuel_card_number or "").strip())
+        worksheet.update_cell(target_row_idx, prov_col, str(fuel_card_provider or "").strip())
+        return True, ""
+
+    except Exception as err:
+        return False, str(err)
+
 def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
     """
     Downstream sync: Pulls all current records from FPD_Fleet_Master Google Sheet.
@@ -188,6 +252,10 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
             'Insurance': 'insurance',
             'Return_Date': 'return_date',
             'Return Date': 'return_date',
+            'Fuel_Card_Number': 'fuel_card_number',
+            'Fuel Card Number': 'fuel_card_number',
+            'Fuel_Card_Provider': 'fuel_card_provider',
+            'Fuel Card Provider': 'fuel_card_provider',
             'Unit_Type': 'unit_type',
             'Unit Type': 'unit_type',
             'Size': 'size'
@@ -200,6 +268,18 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
                 if '_' not in str(r['vehicle_id']) else str(r['vehicle_id']),
                 axis=1
             )
+        # Normalize Fuel Card columns during cloud pull
+        for col in ("fuel_card_number", "fuel_card_provider"):
+            if col in df.columns:
+                df[col] = (
+                    df[col]
+                    .fillna("")
+                    .astype(str)
+                    .str.replace(r"\.0$", "", regex=True)
+                    .str.strip()
+                )
+            else:
+                df[col] = ""
         return True, df, ""
 
     except Exception as e:
@@ -582,7 +662,7 @@ FLEET_SHEET_HEADERS = [
     "Unit_ID", "Provider", "Status", "Restrictions", "Location",
     "Camera Status", "Make", "Model", "Year", "VIN",
     "Plate", "State", "Mileage", "PAVE_Insp", "Registration",
-    "Insurance", "Return_Date", "Size"
+    "Insurance", "Return_Date", "Size", "Fuel_Card_Number", "Fuel_Card_Provider"
 ]
 
 
@@ -736,10 +816,12 @@ def sync_unit_to_fpd_sheet(unit_data: Dict[Any, Any]) -> Tuple[bool, str, str]:
             str(unit_data.get('registration', '')),
             str(unit_data.get('insurance', '')),
             str(unit_data.get('return_date', '')),
-            str(unit_data.get('size', 'L'))
-
+            str(unit_data.get('size', 'L')),
+            str(unit_data.get('fuel_card_number', '')),
+            str(unit_data.get('fuel_card_provider', ''))
         ]
 
+        _ensure_fuel_card_headers(worksheet)
         worksheet.append_row(row)
         return True, sheet_url, ""
 
@@ -986,6 +1068,27 @@ class SyncWorker(QThread):
             # 1. Push any offline-created local vehicles upstream first
             push_unsynced_vehicles_to_cloud(self.db)
 
+            # 1b. Flush any pending offline fuel card or mileage updates upstream
+            for m in self.db.get_pending_mutations():
+                m_id = m['id']
+                a_type = m['action_type']
+                payload = json.loads(m['payload_json'])
+                if a_type == "UPDATE_FUEL_CARD":
+                    ok, _ = update_cloud_fuel_card(
+                        payload.get('vehicle_id', ''),
+                        payload.get('fuel_card_number', ''),
+                        payload.get('fuel_card_provider', '')
+                    )
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
+                elif a_type == "UPDATE_MILEAGE":
+                    ok, _ = update_cloud_vehicle_mileage(
+                        payload.get('vehicle_id', ''),
+                        payload.get('mileage', 0)
+                    )
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
+
             # 2. Pull authoritative cloud fleet
             success, cloud_df, err = pull_fpd_master_sheet()
             if success:
@@ -1033,6 +1136,12 @@ class PushWorker(QThread):
                     update_cloud_vehicle_mileage(payload.get('vehicle_id', ''), payload.get('mileage', 0))
                 elif a_type == "ADD_UNIT":
                     sync_unit_to_fpd_sheet(payload)
+                elif a_type == "UPDATE_FUEL_CARD":
+                    update_cloud_fuel_card(
+                        payload.get('vehicle_id', ''),
+                        payload.get('fuel_card_number', ''),
+                        payload.get('fuel_card_provider', '')
+                    )
 
                 self.db.mark_mutation_synced(m_id)
 

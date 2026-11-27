@@ -118,6 +118,28 @@ class DatabaseManager:
                 if col_name not in existing_cols:
                     cursor.execute(f"ALTER TABLE service_logs ADD COLUMN {col_name} {col_type}")
 
+            # --- 3. FUEL CARD COLUMNS & TIMESTAMPED AUDIT LEDGER ---
+            cursor.execute("PRAGMA table_info(master_vehicles)")
+            mv_cols = {row[1] for row in cursor.fetchall()}
+            if 'fuel_card_number' not in mv_cols:
+                cursor.execute("ALTER TABLE master_vehicles ADD COLUMN fuel_card_number TEXT DEFAULT ''")
+            if 'fuel_card_provider' not in mv_cols:
+                cursor.execute("ALTER TABLE master_vehicles ADD COLUMN fuel_card_provider TEXT DEFAULT ''")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS fuel_card_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    vehicle_id TEXT NOT NULL,
+                    old_card_number TEXT DEFAULT '',
+                    new_card_number TEXT DEFAULT '',
+                    card_provider TEXT DEFAULT '',
+                    action_type TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    notes TEXT DEFAULT ''
+                )
+            """)
+
+            # --- 4. INVENTORY & VENDOR TABLES ---
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS inventory (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -498,16 +520,79 @@ class DatabaseManager:
     # --- VEHICLE PURGE & RETIREMENT ---
     def replace_all_vehicles(self, df: pd.DataFrame) -> None:
         """
-        Reconciles local cache with Google Sheets:
-        Purges cached records and overwrites with authoritative cloud data.
+        Replaces cached master_vehicles with fresh cloud records while preserving
+        active fuel card assignments if Google Sheets has not yet received them.
         """
+        if df is None or df.empty:
+            return
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM master_vehicles")
-            conn.commit()
 
-        if not df.empty:
-            self.save_vehicles_bulk(df)
+            # Snapshot existing local fuel cards before refresh
+            cursor.execute("SELECT vehicle_id, fuel_card_number, fuel_card_provider FROM master_vehicles")
+            local_cards = {
+                str(r['vehicle_id']): (
+                    str(r['fuel_card_number'] or '').strip(),
+                    str(r['fuel_card_provider'] or '').strip()
+                )
+                for r in cursor.fetchall()
+            }
+
+            cursor.execute("DELETE FROM master_vehicles")
+
+            for _, row in df.iterrows():
+                vid = str(row.get('vehicle_id', '')).strip()
+                if not vid:
+                    continue
+
+                cloud_card = str(row.get('fuel_card_number', '') or '').strip()
+                cloud_prov = str(row.get('fuel_card_provider', '') or '').strip()
+                if cloud_card.lower() in ('nan', 'none'):
+                    cloud_card = ''
+                if cloud_prov.lower() in ('nan', 'none'):
+                    cloud_prov = ''
+
+                # Keep local card if cloud cell is still empty
+                if not cloud_card and vid in local_cards and local_cards[vid][0]:
+                    cloud_card, cloud_prov = local_cards[vid]
+
+                raw_mil = str(row.get('mileage', 0)).replace(',', '').split('.')[0]
+                mil_val = int(raw_mil) if raw_mil.isdigit() else 0
+
+                cursor.execute("""
+                    INSERT OR REPLACE INTO master_vehicles (
+                        vehicle_id, unit_id, provider, status, restrictions,
+                        location, camera_status, make, model, year,
+                        vin, plate, state, mileage, pave_insp,
+                        registration, insurance, return_date, unit_type, size,
+                        fuel_card_number, fuel_card_provider
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    vid,
+                    str(row.get('unit_id') or vid.split('_')[-1]),
+                    str(row.get('provider', '')),
+                    str(row.get('status', 'Active')),
+                    str(row.get('restrictions', 'Clear')),
+                    str(row.get('location', 'WNC4')),
+                    str(row.get('camera_status', 'No')),
+                    str(row.get('make', '')),
+                    str(row.get('model', '')),
+                    str(row.get('year', '')),
+                    str(row.get('vin', '')),
+                    str(row.get('plate', '')),
+                    str(row.get('state', '')),
+                    mil_val,
+                    str(row.get('pave_insp', '')),
+                    str(row.get('registration', '')),
+                    str(row.get('insurance', '')),
+                    str(row.get('return_date', '')),
+                    str(row.get('unit_type', 'Standard')),
+                    str(row.get('size', 'L')),
+                    cloud_card,
+                    cloud_prov
+                ))
+            conn.commit()
 
     def retire_vehicle(self, unit_id: str) -> None:
         """Removes a retired unit from the active roster in SQLite."""
@@ -543,6 +628,109 @@ class DatabaseManager:
             """, (datetime.utcnow().isoformat(), queue_id))
             conn.commit()
 
+    # --- Fuel Card Management ---
+
+    def assign_or_replace_fuel_card(
+        self,
+        vehicle_id: str,
+        new_card_number: str,
+        card_provider: str,
+        action_type: str,
+        notes: str = "",
+        reassigned_from_vid: Optional[str] = None
+    ) -> str:
+        """
+        Updates the active fuel card on a vehicle, writes a timestamped audit entry
+        to fuel_card_history, and queues a cloud sync mutation.
+        """
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_new = new_card_number.strip().upper()
+        clean_prov = card_provider.strip()
+
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+
+            # 1. Fetch existing card on target unit
+            cursor.execute("SELECT fuel_card_number FROM master_vehicles WHERE vehicle_id = ?", (vehicle_id,))
+            row = cursor.fetchone()
+            old_card = str(row['fuel_card_number'] or '') if row else ''
+
+            # 2. If card was pulled from another active unit, clear it there and log transfer
+            if reassigned_from_vid and reassigned_from_vid != vehicle_id:
+                cursor.execute("""
+                    UPDATE master_vehicles
+                    SET fuel_card_number = '', fuel_card_provider = ''
+                    WHERE vehicle_id = ?
+                """, (reassigned_from_vid,))
+                cursor.execute("""
+                    INSERT INTO fuel_card_history (
+                        vehicle_id, old_card_number, new_card_number, card_provider,
+                        action_type, timestamp, notes
+                    ) VALUES (?, ?, '', ?, ?, ?, ?)
+                """, (
+                    reassigned_from_vid,
+                    clean_new,
+                    clean_prov,
+                    "Transferred Out",
+                    ts,
+                    f"Card {clean_new} reassigned to unit {vehicle_id}."
+                ))
+
+            # 3. Update active card on target unit (cleared if deactivating)
+            active_card = "" if action_type.startswith("Deactivate") else clean_new
+            active_prov = "" if action_type.startswith("Deactivate") else clean_prov
+
+            cursor.execute("""
+                UPDATE master_vehicles
+                SET fuel_card_number = ?, fuel_card_provider = ?
+                WHERE vehicle_id = ?
+            """, (active_card, active_prov, vehicle_id))
+
+            # 4. Append immutable timestamped audit record
+            cursor.execute("""
+                INSERT INTO fuel_card_history (
+                    vehicle_id, old_card_number, new_card_number, card_provider,
+                    action_type, timestamp, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                vehicle_id,
+                old_card,
+                active_card,
+                clean_prov,
+                action_type,
+                ts,
+                notes.strip()
+            ))
+            conn.commit()
+
+        self.enqueue_mutation(
+            action_type="UPDATE_FUEL_CARD",
+            target_id=vehicle_id,
+            payload={
+                "vehicle_id": vehicle_id,
+                "old_card_number": old_card,
+                "fuel_card_number": active_card,
+                "fuel_card_provider": active_prov,
+                "action_type": action_type,
+                "timestamp": ts,
+                "notes": notes.strip()
+            }
+        )
+        return ts
+
+    def get_fuel_card_history(self, vehicle_id: str) -> list:
+        """Returns chronological fuel card assignment and replacement logs for a unit."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, timestamp, action_type, old_card_number, new_card_number, card_provider, notes
+                FROM fuel_card_history
+                WHERE vehicle_id = ?
+                ORDER BY id DESC
+            """, (vehicle_id,))
+            return [dict(r) for r in cursor.fetchall()]
+    
     # --- INVENTORY & VENDORS ---
 
     def get_vendor_list(self) -> List[str]:

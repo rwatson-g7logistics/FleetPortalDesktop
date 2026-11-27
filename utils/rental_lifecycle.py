@@ -29,13 +29,13 @@ from config import SUBFOLDER_PAVE
 
 def evaluate_rental_compliance(return_date_str: str) -> Dict[str, Any]:
     """
-    Evaluates return date thresholds:
-    - delta > 3 days: Compliant
-    - delta in [2, 3] days: Warning
-    - delta == 1 day: Critical Warning
-    - delta <= 0 days: Auto-Retire Trigger
+    Evaluates return date thresholds across ISO and US date formats:
+    - days_left > 3: Compliant
+    - days_left in (2, 3): Warning
+    - days_left == 1: Due Tomorrow
+    - days_left <= 0: Return Due Today / Overdue
     """
-    if not return_date_str or return_date_str in ['Unknown', 'Clear', 'OK', 'N/A']:
+    if not return_date_str or str(return_date_str).strip() in ['Unknown', 'Clear', 'OK', 'N/A', 'None']:
         return {
             'status': 'NONE',
             'badge': '—',
@@ -44,45 +44,16 @@ def evaluate_rental_compliance(return_date_str: str) -> Dict[str, Any]:
             'days_left': 999
         }
 
-    try:
-        clean_date = return_date_str.split(' ')[0].strip()
-        ret_date = datetime.strptime(clean_date, "%Y-%m-%d").date()
-        today = datetime.today().date()
-        days_left = (ret_date - today).days
+    clean_date = str(return_date_str).split(' ')[0].strip()
+    ret_date = None
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d"):
+        try:
+            ret_date = datetime.strptime(clean_date, fmt).date()
+            break
+        except ValueError:
+            continue
 
-        if days_left > 3:
-            return {
-                'status': 'COMPLIANT',
-                'badge': '✅ Compliant',
-                'color': '#A6E3A1',
-                'tooltip': f"Rental Active: {days_left} days remaining ({clean_date})\n(Click to extend return date)",
-                'days_left': days_left
-            }
-        elif days_left in (2, 3):
-            return {
-                'status': 'WARNING',
-                'badge': f'⚠️ {days_left}d Left',
-                'color': '#F9E2AF',
-                'tooltip': f"⚠️ RETURN WARNING: Due in {days_left} days ({clean_date})\n(Click to extend return date)",
-                'days_left': days_left
-            }
-        elif days_left == 1:
-            return {
-                'status': 'CRITICAL',
-                'badge': '🚨 Due Tomorrow',
-                'color': '#F38BA8',
-                'tooltip': f"🚨 CRITICAL: Return scheduled for tomorrow ({clean_date})!\n(Click to extend return date)",
-                'days_left': days_left
-            }
-        else:
-            return {
-                'status': 'EXPIRED',
-                'badge': '🚨 Return Due Today' if days_left == 0 else f'🚨 {abs(days_left)}d Overdue',
-                'color': '#F38BA8',
-                'tooltip': f"🚨 SCHEDULED RETURN REACHED ({clean_date})\nEligible for automated de-fleet.",
-                'days_left': days_left
-            }
-    except ValueError:
+    if not ret_date:
         return {
             'status': 'INVALID',
             'badge': '⚠️ Date Error',
@@ -91,6 +62,41 @@ def evaluate_rental_compliance(return_date_str: str) -> Dict[str, Any]:
             'days_left': 999
         }
 
+    today = datetime.today().date()
+    days_left = (ret_date - today).days
+
+    if days_left > 3:
+        return {
+            'status': 'COMPLIANT',
+            'badge': '✅ Compliant',
+            'color': '#A6E3A1',
+            'tooltip': f"Rental Active: {days_left} days remaining ({clean_date})\n(Click to extend return date)",
+            'days_left': days_left
+        }
+    elif days_left in (2, 3):
+        return {
+            'status': 'WARNING',
+            'badge': f'⚠️ {days_left}d Left',
+            'color': '#F9E2AF',
+            'tooltip': f"⚠️ RETURN WARNING: Due in {days_left} days ({clean_date})\n(Click to extend return date)",
+            'days_left': days_left
+        }
+    elif days_left == 1:
+        return {
+            'status': 'CRITICAL',
+            'badge': '🚨 Due Tomorrow',
+            'color': '#F38BA8',
+            'tooltip': f"🚨 CRITICAL: Return scheduled for tomorrow ({clean_date})!\n(Click to extend return date)",
+            'days_left': days_left
+        }
+    else:
+        return {
+            'status': 'EXPIRED',
+            'badge': '🚨 Return Due Today' if days_left == 0 else f'🚨 {abs(days_left)}d Overdue',
+            'color': '#F38BA8',
+            'tooltip': f"🚨 SCHEDULED RETURN REACHED ({clean_date})\nEligible for automated de-fleet.",
+            'days_left': days_left
+        }
 
 class ExtendRentalDialog(QDialog):
     """Modal to extend rental contract, attach agreement docs, or restore a retired unit."""

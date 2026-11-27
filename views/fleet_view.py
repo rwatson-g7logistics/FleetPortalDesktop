@@ -34,6 +34,7 @@ from utils.rental_lifecycle import (
 )
 from utils.service_tracker import evaluate_vehicle_health
 from utils.provider_sop import get_sop_for_provider
+from utils.fuel_card_manager import FuelCardDialog
 
 # --- CLOUD SYNC & FOLDER CONSTANTS ---
 from cloud_sync import upload_file_to_drive_sync, sync_unit_to_fpd_sheet, push_unsynced_vehicles_to_cloud
@@ -785,7 +786,7 @@ class FleetView(QWidget):
         filter_layout.setContentsMargins(15, 12, 15, 12)
 
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("🔍 Search Unit #, VIN, or Plate...")
+        self.txt_search.setPlaceholderText("🔍 Search Unit #, VIN, Plate, or Fuel Card...")
         self.txt_search.setFixedHeight(35)
         self.txt_search.setStyleSheet("""
             QLineEdit {
@@ -810,25 +811,26 @@ class FleetView(QWidget):
 
         # --- 3. VEHICLES TABLE WIDGET ---
         self.table = QTableWidget()
-        self.table.setColumnCount(10)
+        self.table.setColumnCount(11)
         self.table.setHorizontalHeaderLabels([
-            "Unit ID", "Provider", "VIN", "Plate #", "State", 
-            "Camera", "Mileage", "Service Status", "Restrictions", "Compliance / Return"
+            "Unit ID", "Provider", "VIN", "Plate #", "State",
+            "Camera", "Fuel Card", "Mileage", "Service Status", "Restrictions", "Compliance / Return"
         ])
         
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
         
-        self.table.setColumnWidth(0, 80)
-        self.table.setColumnWidth(1, 100)
-        self.table.setColumnWidth(2, 160)
-        self.table.setColumnWidth(3, 100)
-        self.table.setColumnWidth(4, 60)
-        self.table.setColumnWidth(5, 80)
-        self.table.setColumnWidth(6, 110)
-        self.table.setColumnWidth(7, 160)
-        self.table.setColumnWidth(8, 120)
-        self.table.setColumnWidth(9, 250)
+        self.table.setColumnWidth(0, 80)    # Unit ID
+        self.table.setColumnWidth(1, 100)   # Provider
+        self.table.setColumnWidth(2, 160)   # VIN
+        self.table.setColumnWidth(3, 100)   # Plate
+        self.table.setColumnWidth(4, 60)    # State
+        self.table.setColumnWidth(5, 80)    # Camera
+        self.table.setColumnWidth(6, 115)   # Fuel Card
+        self.table.setColumnWidth(7, 110)   # Mileage
+        self.table.setColumnWidth(8, 160)   # Service Status
+        self.table.setColumnWidth(9, 120)   # Restrictions
+        self.table.setColumnWidth(10, 250)  # Compliance / Return
         
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1085,11 +1087,16 @@ class FleetView(QWidget):
         df = self.vehicles_df.copy()
         query = self.txt_search.text().strip().lower()
         if query:
-            df = df[
-                df['vehicle_id'].astype(str).str.lower().str.contains(query, na=False) |
-                df['vin'].astype(str).str.lower().str.contains(query, na=False) |
-                df['plate'].astype(str).str.lower().str.contains(query, na=False)
-            ]
+         fuel_match = (
+             df['fuel_card_number'].astype(str).str.lower().str.contains(query, na=False)
+             if 'fuel_card_number' in df.columns else False
+         )
+         df = df[
+             df['vehicle_id'].astype(str).str.lower().str.contains(query, na=False) |
+             df['vin'].astype(str).str.lower().str.contains(query, na=False) |
+             df['plate'].astype(str).str.lower().str.contains(query, na=False) |
+             fuel_match
+         ]
 
         stat = self.cmb_status.currentText()
         if stat != "All Statuses":
@@ -1128,35 +1135,52 @@ class FleetView(QWidget):
 
             # Compliance Tracker: Standardized Return Date & Document Expiration for ALL Units
             tooltip_lines = []
-            
-            # 1. Return Date Flagging (Applies to both Fleet & Temp if a date is set)
+            comp_badge = "✅ Compliant"
+            comp_color = "#A6E3A1"
+
+            # 1. Return Date Flagging
             if ret_date_str and ret_date_str not in ['None', 'N/A', 'Clear', '', 'Unknown']:
                 eval_res = evaluate_rental_compliance(ret_date_str)
                 comp_badge = eval_res['badge']
                 comp_color = eval_res['color']
                 tooltip_lines.append(eval_res['tooltip'])
-            else:
-                comp_badge = "✅ Compliant"
-                comp_color = "#A6E3A1"
 
-            # 2. Registration and Insurance Expiration Tracking
+            # 2. Registration and Insurance Expiration Tracking (Multi-format)
             for doc_name, doc_data in [("Registration", reg_val), ("Insurance", ins_val)]:
-                if doc_data and doc_data not in ['Unknown', 'Clear', 'OK', 'N/A']:
-                    try:
-                        doc_date = datetime.strptime(doc_data.split(' ')[0], "%Y-%m-%d").date()
+                clean_doc = str(doc_data).split(' ')[0].strip()
+                if clean_doc and clean_doc not in ['Unknown', 'Clear', 'OK', 'N/A', 'None']:
+                    doc_date = None
+                    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d"):
+                        try:
+                            doc_date = datetime.strptime(clean_doc, fmt).date()
+                            break
+                        except ValueError:
+                            continue
+
+                    if doc_date:
                         doc_delta = (doc_date - today).days
                         if doc_delta < 0:
                             comp_badge = "🚨 EXPIRED"
                             comp_color = "#F38BA8"
-                            tooltip_lines.append(f"🚨 EXPIRED {doc_name}: {abs(doc_delta)} days ago ({doc_data})")
+                            tooltip_lines.append(f"🚨 EXPIRED {doc_name}: {abs(doc_delta)} days ago ({clean_doc})")
+                        elif doc_delta == 0:
+                            if comp_badge != "🚨 EXPIRED":
+                                comp_badge = "🚨 Due Today"
+                                comp_color = "#F38BA8"
+                            tooltip_lines.append(f"🚨 {doc_name} DUE TODAY ({clean_doc})")
+                        elif doc_delta == 1:
+                            if comp_badge not in ["🚨 EXPIRED", "🚨 Due Today"]:
+                                comp_badge = "🚨 Due Tomorrow"
+                                comp_color = "#F38BA8"
+                            tooltip_lines.append(f"🚨 {doc_name} DUE TOMORROW ({clean_doc})")
                         elif doc_delta <= 30:
-                            if comp_badge not in ["🚨 EXPIRED", "🚨 Due Tomorrow", "🚨 Return Due Today"]:
+                            if comp_badge not in ["🚨 EXPIRED", "🚨 Due Today", "🚨 Due Tomorrow", "🚨 Return Due Today"]:
                                 comp_badge = "⚠️ EXPIRING"
                                 comp_color = "#F9E2AF"
-                            tooltip_lines.append(f"⚠️ EXPIRING {doc_name}: In {doc_delta} days ({doc_data})")
+                            tooltip_lines.append(f"⚠️ EXPIRING {doc_name}: In {doc_delta} days ({clean_doc})")
                         else:
-                            tooltip_lines.append(f"✅ {doc_name}: Valid ({doc_data})")
-                    except ValueError:
+                            tooltip_lines.append(f"✅ {doc_name}: Valid ({clean_doc})")
+                    else:
                         tooltip_lines.append(f"ℹ️ {doc_name}: {doc_data}")
 
             comp_item = QTableWidgetItem(comp_badge)
@@ -1164,7 +1188,7 @@ class FleetView(QWidget):
             font = comp_item.font()
             font.setUnderline(True)
             comp_item.setFont(font)
-            comp_item.setToolTip("\n".join(tooltip_lines))
+            comp_item.setToolTip("\n".join(tooltip_lines) if tooltip_lines else "All compliance dates valid")
 
             # Populate row
             item_id = QTableWidgetItem(display_num)
@@ -1182,60 +1206,75 @@ class FleetView(QWidget):
             item_mil = QTableWidgetItem(f"{mileage:,} mi")
             item_mil.setForeground(QColor("#89B4FA"))
             item_mil.setFlags(item_mil.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(row_idx, 6, item_mil)
-
+            fuel_num = str(row_data.get('fuel_card_number', '') or '').strip()
+            fuel_prov = str(row_data.get('fuel_card_provider', '') or '').strip()
+            item_fuel = QTableWidgetItem(f"⛽ {fuel_num}" if fuel_num else "— Assign —")
+            item_fuel.setForeground(QColor("#F9E2AF") if fuel_num else QColor("#6C7086"))
+            item_fuel.setToolTip(
+                f"Active Card: {fuel_num} ({fuel_prov})\n(Click to replace damaged/lost card)"
+                if fuel_num else "No fuel card assigned\n(Click to assign card)"
+            )
+            self.table.setItem(row_idx, 6, item_fuel)
+            self.table.setItem(row_idx, 7, item_mil)
+            
             item_svc = QTableWidgetItem(svc_status)
             item_svc.setForeground(QColor(svc_color))
             item_svc.setToolTip(svc_tooltip)
             font_svc = item_svc.font()
             font_svc.setUnderline(True)
             item_svc.setFont(font_svc)
-            self.table.setItem(row_idx, 7, item_svc)
-            self.table.setItem(row_idx, 8, QTableWidgetItem(str(row_data.get('restrictions', 'Clear'))))
-            self.table.setItem(row_idx, 9, comp_item)
+            self.table.setItem(row_idx, 8, item_svc)
+            
+            self.table.setItem(row_idx, 9, QTableWidgetItem(str(row_data.get('restrictions', 'Clear'))))
+            self.table.setItem(row_idx, 10, comp_item)
 
     def handle_cell_click(self, row: int, col: int) -> None:
-        """Routes single-clicks: opens service telemetry on col 7, rental extension on col 9."""
+        """Routes single-clicks: fuel card on col 6, service telemetry on col 8, compliance on col 10."""
         item_vid = self.table.item(row, 0)
         if not item_vid:
             return
         vid = str(item_vid.data(Qt.ItemDataRole.UserRole) or item_vid.text()).strip()
 
-        print(f"[CLICK DEBUG] Row={row}, Col={col}, VID={vid}")
-
-        # Column 7: Service Status -> Open Dedicated Service Telemetry Hub
-        if col == 7:
-            print(f"[CLICK DEBUG] Emitting service_hub_requested for {vid}")
-            self.service_hub_requested.emit(vid)
-            return
-
-        # Column 9: Compliance / Return Date
-        if col == 9:
+        # Column 6: Fuel Card Assignment / Replacement
+        if col == 6:
             matches = self.vehicles_df[self.vehicles_df['vehicle_id'] == vid]
             if not matches.empty:
                 v_data = matches.iloc[0].to_dict()
-                # Single-click opens the Unified Compliance Manager for any vehicle
+                dialog = FuelCardDialog(self.db, v_data, parent=self)
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    self.refresh_data()
+                    self.data_mutated.emit()
+            return
+
+        # Column 8: Service Status -> Open Dedicated Service Telemetry Hub
+        if col == 8:
+            self.service_hub_requested.emit(vid)
+            return
+
+        # Column 10: Compliance / Return Date
+        if col == 10:
+            matches = self.vehicles_df[self.vehicles_df['vehicle_id'] == vid]
+            if not matches.empty:
+                v_data = matches.iloc[0].to_dict()
                 dialog = ExtendRentalDialog(self.db, v_data, is_retired=False, parent=self)
                 if dialog.exec() == QDialog.DialogCode.Accepted:
                     self.refresh_data()
                     self.data_mutated.emit()
 
     def handle_cell_double_click(self, row: int, col: int) -> None:
-        """Routes double-clicks: edits mileage if in col 6, else opens profile."""
+        """Routes double-clicks: edits mileage if in col 7, else opens profile."""
         item_vid = self.table.item(row, 0)
-        # Pulls the exact "merchants_1" vehicle_id from stored item data
         vehicle_id = str(item_vid.data(Qt.ItemDataRole.UserRole) or item_vid.text() if item_vid else "")
 
-        if col == 6:  # Mileage Column
-            item_mil = self.table.item(row, 6)
+        if col == 7:  # Mileage Column
+            item_mil = self.table.item(row, 7)
             raw_str = (item_mil.text() if item_mil else "").replace(" mi", "").replace(",", "")
             current_mil = int(raw_str) if raw_str.isdigit() else 0
             dialog = MileageUpdateDialog(vehicle_id, current_mil, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 new_mil = dialog.new_mileage
                 self.db.update_vehicle_mileage(vehicle_id, new_mil)
-                
-                # Push odometer change to Google Sheets so force-refresh won't overwrite it
+
                 from cloud_sync import update_cloud_vehicle_mileage
                 update_cloud_vehicle_mileage(vehicle_id, new_mil)
 

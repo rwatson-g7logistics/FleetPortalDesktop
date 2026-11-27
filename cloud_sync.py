@@ -828,6 +828,170 @@ def sync_unit_to_fpd_sheet(unit_data: Dict[Any, Any]) -> Tuple[bool, str, str]:
     except Exception as err:
         return False, "", str(err)
 
+def sync_service_log_to_cloud(service_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Appends a commercial or in-house maintenance/inspection record to FPD_Service_Log
+    inside FPD_ROOT_FOLDER_ID so service telemetry persists across workstations.
+    """
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        sheet_name = "FPD_Service_Log"
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+
+        headers = [
+            "Vehicle_ID", "VIN", "Date", "Service_Type", "Mileage", "Vendor",
+            "Location", "Invoice_Num", "Cost", "Payment_Route", "Tire_Count",
+            "Tire_Positions", "Tread_DF", "Tread_PF", "Tread_DR", "Tread_PR",
+            "Brake_Front_MM", "Brake_Front_Pct", "Brake_Rear_MM", "Brake_Rear_Pct",
+            "Rotor_Condition", "Notes"
+        ]
+
+        if files:
+            ws = client.open_by_key(files[0]['id']).sheet1
+            if not ws.row_values(1):
+                ws.append_row(headers)
+        else:
+            meta = {
+                'name': sheet_name,
+                'mimeType': 'application/vnd.google-apps.spreadsheet',
+                'parents': [FPD_ROOT_FOLDER_ID]
+            }
+            created = service.files().create(body=meta, fields='id').execute()
+            ws = client.open_by_key(created['id']).sheet1
+            ws.append_row(headers)
+
+        row = [
+            str(service_data.get('vehicle_id', '')),
+            str(service_data.get('vin', '')),
+            str(service_data.get('date', '')),
+            str(service_data.get('service_type', '')),
+            int(service_data.get('mileage', 0) or 0),
+            str(service_data.get('vendor', '')),
+            str(service_data.get('location', 'On Yard')),
+            str(service_data.get('invoice_num', '')),
+            float(service_data.get('cost', 0.0) or 0.0),
+            str(service_data.get('payment_route', 'Provider')),
+            int(service_data.get('tire_count', 0) or 0),
+            str(service_data.get('tire_positions', '')),
+            int(service_data.get('tread_df', 0) or 0),
+            int(service_data.get('tread_pf', 0) or 0),
+            int(service_data.get('tread_dr', 0) or 0),
+            int(service_data.get('tread_pr', 0) or 0),
+            int(service_data.get('brake_front_mm', 0) or 0),
+            int(service_data.get('brake_front_pct', 0) or 0),
+            int(service_data.get('brake_rear_mm', 0) or 0),
+            int(service_data.get('brake_rear_pct', 0) or 0),
+            str(service_data.get('rotor_condition', 'Good')),
+            str(service_data.get('notes', ''))
+        ]
+        ws.append_row(row)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+
+def sync_fuel_card_log_to_cloud(log_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Appends a timestamped fuel card assignment, damage, loss, or recovery record
+    to FPD_Fuel_Card_Log inside FPD_ROOT_FOLDER_ID.
+    """
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        sheet_name = "FPD_Fuel_Card_Log"
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+
+        headers = [
+            "Timestamp", "Vehicle_ID", "Action_Type",
+            "Old_Card_Number", "New_Card_Number", "Card_Provider", "Notes"
+        ]
+
+        if files:
+            ws = client.open_by_key(files[0]['id']).sheet1
+            if not ws.row_values(1):
+                ws.append_row(headers)
+        else:
+            meta = {
+                'name': sheet_name,
+                'mimeType': 'application/vnd.google-apps.spreadsheet',
+                'parents': [FPD_ROOT_FOLDER_ID]
+            }
+            created = service.files().create(body=meta, fields='id').execute()
+            ws = client.open_by_key(created['id']).sheet1
+            ws.append_row(headers)
+
+        row = [
+            str(log_data.get('timestamp', '')),
+            str(log_data.get('vehicle_id', '')),
+            str(log_data.get('action_type', '')),
+            str(log_data.get('old_card_number', '')),
+            str(log_data.get('fuel_card_number', '')),
+            str(log_data.get('fuel_card_provider', '')),
+            str(log_data.get('notes', ''))
+        ]
+        ws.append_row(row)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+def _pull_sheet_records_by_name(sheet_name: str) -> Tuple[bool, list, str]:
+    """Fetches all row dictionaries from a named Google Sheet inside FPD_ROOT_FOLDER_ID."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, [], "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+        if not files:
+            return True, [], ""
+
+        ws = client.open_by_key(files[0]['id']).sheet1
+        records = ws.get_all_records()
+        return True, records, ""
+    except Exception as err:
+        return False, [], str(err)
+
+
+def pull_fpd_service_log() -> Tuple[bool, list, str]:
+    """Downstream sync: Pulls all service and inspection records from FPD_Service_Log."""
+    return _pull_sheet_records_by_name("FPD_Service_Log")
+
+
+def pull_fpd_fuel_card_log() -> Tuple[bool, list, str]:
+    """Downstream sync: Pulls all fuel card incident/assignment records from FPD_Fuel_Card_Log."""
+    return _pull_sheet_records_by_name("FPD_Fuel_Card_Log")
 
 def upload_file_to_drive_sync(
     local_filepath: str, 
@@ -1095,6 +1259,24 @@ class SyncWorker(QThread):
                 if not cloud_df.empty:
                     self.db.replace_all_vehicles(cloud_df)
                     self.vehicles_loaded.emit(len(cloud_df))
+
+                # 3. Hydrate missing service & fuel card audit logs for multi-machine parity
+                svc_ok, svc_records, svc_err = pull_fpd_service_log()
+                if svc_ok and svc_records:
+                    added_svc = self.db.hydrate_service_logs_from_cloud(svc_records)
+                    if added_svc:
+                        print(f"[STARTUP SYNC] Hydrated {added_svc} service record(s) from FPD_Service_Log.")
+                elif not svc_ok:
+                    print(f"[STARTUP SYNC WARNING] Service log pull skipped: {svc_err}")
+
+                card_ok, card_records, card_err = pull_fpd_fuel_card_log()
+                if card_ok and card_records:
+                    added_cards = self.db.hydrate_fuel_card_history_from_cloud(card_records)
+                    if added_cards:
+                        print(f"[STARTUP SYNC] Hydrated {added_cards} fuel card log(s) from FPD_Fuel_Card_Log.")
+                elif not card_ok:
+                    print(f"[STARTUP SYNC WARNING] Fuel card log pull skipped: {card_err}")
+
                 self.sync_finished.emit(True, "Cloud Sync: Up to Date")
             else:
                 print(f"[STARTUP SYNC WARNING] Could not pull cloud master: {err}")
@@ -1132,18 +1314,26 @@ class PushWorker(QThread):
                 a_type = m['action_type']
                 payload = json.loads(m['payload_json'])
 
+                ok = False
                 if a_type == "UPDATE_MILEAGE":
-                    update_cloud_vehicle_mileage(payload.get('vehicle_id', ''), payload.get('mileage', 0))
+                    ok, _ = update_cloud_vehicle_mileage(payload.get('vehicle_id', ''), payload.get('mileage', 0))
                 elif a_type == "ADD_UNIT":
-                    sync_unit_to_fpd_sheet(payload)
+                    ok, _, _ = sync_unit_to_fpd_sheet(payload)
+                elif a_type == "LOG_SERVICE":
+                    ok, _ = sync_service_log_to_cloud(payload)
                 elif a_type == "UPDATE_FUEL_CARD":
-                    update_cloud_fuel_card(
+                    ok_card, _ = update_cloud_fuel_card(
                         payload.get('vehicle_id', ''),
                         payload.get('fuel_card_number', ''),
                         payload.get('fuel_card_provider', '')
                     )
+                    ok_log, _ = sync_fuel_card_log_to_cloud(payload)
+                    ok = ok_card and ok_log
+                else:
+                    ok = True
 
-                self.db.mark_mutation_synced(m_id)
+                if ok:
+                    self.db.mark_mutation_synced(m_id)
 
             status_msg = "Cloud Sync: Up to Date"
             if pushed_count > 0:

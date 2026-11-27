@@ -784,6 +784,158 @@ class DatabaseManager:
                 ORDER BY id DESC
             """, (vehicle_id,))
             return [dict(r) for r in cursor.fetchall()]
+
+    def hydrate_service_logs_from_cloud(self, records: List[Dict[str, Any]]) -> int:
+        """
+        Inserts missing cloud service/inspection records into local SQLite without
+        re-enqueuing upstream mutations. Returns count of newly hydrated rows.
+        """
+        if not records:
+            return 0
+
+        inserted = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT vehicle_id, date, service_type, mileage, invoice_num
+                FROM service_logs
+            """)
+            existing_keys = {
+                (
+                    str(r['vehicle_id'] or '').strip(),
+                    str(r['date'] or '').strip(),
+                    str(r['service_type'] or '').strip(),
+                    int(r['mileage'] or 0),
+                    str(r['invoice_num'] or '').strip(),
+                )
+                for r in cursor.fetchall()
+            }
+
+            def _to_int(val: Any, default: int = 0) -> int:
+                try:
+                    return int(float(str(val).replace(',', '').strip())) if str(val).strip() not in ('', 'None', 'nan') else default
+                except (ValueError, TypeError):
+                    return default
+
+            def _to_float(val: Any, default: float = 0.0) -> float:
+                try:
+                    return float(str(val).replace('$', '').replace(',', '').strip()) if str(val).strip() not in ('', 'None', 'nan') else default
+                except (ValueError, TypeError):
+                    return default
+
+            for rec in records:
+                vid = str(rec.get('Vehicle_ID') or rec.get('vehicle_id') or '').strip()
+                if not vid:
+                    continue
+
+                dt_val = str(rec.get('Date') or rec.get('date') or '').strip()
+                svc_val = str(rec.get('Service_Type') or rec.get('service_type') or '').strip()
+                mil_val = _to_int(rec.get('Mileage') if 'Mileage' in rec else rec.get('mileage', 0))
+                inv_val = str(rec.get('Invoice_Num') or rec.get('invoice_num') or '').strip()
+
+                dedup_key = (vid, dt_val, svc_val, mil_val, inv_val)
+                if dedup_key in existing_keys:
+                    continue
+
+                cursor.execute("""
+                    INSERT INTO service_logs (
+                        vehicle_id, vin, date, service_type, mileage, vendor, location,
+                        invoice_num, cost, notes, payment_route, tire_count, tire_positions,
+                        tread_df, tread_pf, tread_dr, tread_pr,
+                        brake_front_mm, brake_front_pct, brake_rear_mm, brake_rear_pct,
+                        rotor_condition
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    vid,
+                    str(rec.get('VIN') or rec.get('vin') or '').strip(),
+                    dt_val,
+                    svc_val,
+                    mil_val,
+                    str(rec.get('Vendor') or rec.get('vendor') or '').strip(),
+                    str(rec.get('Location') or rec.get('location') or 'On Yard').strip(),
+                    inv_val,
+                    _to_float(rec.get('Cost') if 'Cost' in rec else rec.get('cost', 0.0)),
+                    str(rec.get('Notes') or rec.get('notes') or '').strip(),
+                    str(rec.get('Payment_Route') or rec.get('payment_route') or 'Provider').strip(),
+                    _to_int(rec.get('Tire_Count') if 'Tire_Count' in rec else rec.get('tire_count', 0)),
+                    str(rec.get('Tire_Positions') or rec.get('tire_positions') or '').strip(),
+                    _to_int(rec.get('Tread_DF') if 'Tread_DF' in rec else rec.get('tread_df', 0)),
+                    _to_int(rec.get('Tread_PF') if 'Tread_PF' in rec else rec.get('tread_pf', 0)),
+                    _to_int(rec.get('Tread_DR') if 'Tread_DR' in rec else rec.get('tread_dr', 0)),
+                    _to_int(rec.get('Tread_PR') if 'Tread_PR' in rec else rec.get('tread_pr', 0)),
+                    _to_int(rec.get('Brake_Front_MM') if 'Brake_Front_MM' in rec else rec.get('brake_front_mm', 0)),
+                    _to_int(rec.get('Brake_Front_Pct') if 'Brake_Front_Pct' in rec else rec.get('brake_front_pct', 0)),
+                    _to_int(rec.get('Brake_Rear_MM') if 'Brake_Rear_MM' in rec else rec.get('brake_rear_mm', 0)),
+                    _to_int(rec.get('Brake_Rear_Pct') if 'Brake_Rear_Pct' in rec else rec.get('brake_rear_pct', 0)),
+                    str(rec.get('Rotor_Condition') or rec.get('rotor_condition') or 'Good').strip()
+                ))
+
+                cursor.execute("""
+                    UPDATE master_vehicles
+                    SET mileage = MAX(COALESCE(mileage, 0), ?)
+                    WHERE vehicle_id = ?
+                """, (mil_val, vid))
+
+                existing_keys.add(dedup_key)
+                inserted += 1
+
+            conn.commit()
+        return inserted
+
+    def hydrate_fuel_card_history_from_cloud(self, records: List[Dict[str, Any]]) -> int:
+        """
+        Inserts missing cloud fuel card audit events into local SQLite without
+        re-enqueuing upstream mutations. Returns count of newly hydrated rows.
+        """
+        if not records:
+            return 0
+
+        inserted = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT vehicle_id, timestamp, action_type, old_card_number, new_card_number
+                FROM fuel_card_history
+            """)
+            existing_keys = {
+                (
+                    str(r['vehicle_id'] or '').strip(),
+                    str(r['timestamp'] or '').strip(),
+                    str(r['action_type'] or '').strip(),
+                    str(r['old_card_number'] or '').strip(),
+                    str(r['new_card_number'] or '').strip(),
+                )
+                for r in cursor.fetchall()
+            }
+
+            for rec in records:
+                vid = str(rec.get('Vehicle_ID') or rec.get('vehicle_id') or '').strip()
+                ts_val = str(rec.get('Timestamp') or rec.get('timestamp') or '').strip()
+                act_val = str(rec.get('Action_Type') or rec.get('action_type') or '').strip()
+                if not vid or not ts_val or not act_val:
+                    continue
+
+                old_c = str(rec.get('Old_Card_Number') or rec.get('old_card_number') or '').strip()
+                new_c = str(rec.get('New_Card_Number') or rec.get('new_card_number') or '').strip()
+                prov_c = str(rec.get('Card_Provider') or rec.get('card_provider') or '').strip()
+                notes_c = str(rec.get('Notes') or rec.get('notes') or '').strip()
+
+                dedup_key = (vid, ts_val, act_val, old_c, new_c)
+                if dedup_key in existing_keys:
+                    continue
+
+                cursor.execute("""
+                    INSERT INTO fuel_card_history (
+                        vehicle_id, old_card_number, new_card_number, card_provider,
+                        action_type, timestamp, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (vid, old_c, new_c, prov_c, act_val, ts_val, notes_c))
+
+                existing_keys.add(dedup_key)
+                inserted += 1
+
+            conn.commit()
+        return inserted
     
     # --- INVENTORY & VENDORS ---
 

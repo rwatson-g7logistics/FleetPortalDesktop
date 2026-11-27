@@ -486,10 +486,36 @@ class DatabaseManager:
                 ))
             conn.commit()
 
+    def _ensure_master_vehicles_schema(self, cursor) -> None:
+        """Adds any missing columns to an existing master_vehicles table before sync."""
+        cursor.execute("PRAGMA table_info(master_vehicles)")
+        existing_cols = {row[1] for row in cursor.fetchall()}
+        if not existing_cols:
+            return
+
+        required_cols = {
+            'unit_id': "TEXT DEFAULT ''",
+            'status': "TEXT DEFAULT 'Active'",
+            'restrictions': "TEXT DEFAULT 'Clear'",
+            'location': "TEXT DEFAULT 'WNC4'",
+            'camera_status': "TEXT DEFAULT 'No'",
+            'pave_insp': "TEXT DEFAULT ''",
+            'registration': "TEXT DEFAULT ''",
+            'insurance': "TEXT DEFAULT ''",
+            'return_date': "TEXT DEFAULT ''",
+            'unit_type': "TEXT DEFAULT 'Standard'",
+            'size': "TEXT DEFAULT 'L'",
+            'fuel_card_number': "TEXT DEFAULT ''",
+            'fuel_card_provider': "TEXT DEFAULT ''",
+        }
+        for col_name, col_def in required_cols.items():
+            if col_name not in existing_cols:
+                cursor.execute(f"ALTER TABLE master_vehicles ADD COLUMN {col_name} {col_def}")
+
     def get_all_vehicles(self) -> pd.DataFrame:
-        """Retrieves all cached vehicles from SQLite."""
+        """Retrieves all cached active vehicles as a Pandas DataFrame."""
         with self.get_connection() as conn:
-            return pd.read_sql_query("SELECT * FROM master_vehicles", conn)
+            return pd.read_sql_query("SELECT * FROM master_vehicles ORDER BY vehicle_id ASC", conn)
 
     def update_vehicle_mileage(self, vehicle_id: str, new_mileage: int) -> None:
         """Updates vehicle mileage in SQLite and logs mutation."""
@@ -518,6 +544,33 @@ class DatabaseManager:
         )
 
     # --- VEHICLE PURGE & RETIREMENT ---
+
+    def _ensure_master_vehicles_schema(self, cursor) -> None:
+        """Adds any missing columns to an existing master_vehicles table before sync."""
+        cursor.execute("PRAGMA table_info(master_vehicles)")
+        existing_cols = {row[1] for row in cursor.fetchall()}
+        if not existing_cols:
+            return
+
+        required_cols = {
+            'unit_id': "TEXT DEFAULT ''",
+            'status': "TEXT DEFAULT 'Active'",
+            'restrictions': "TEXT DEFAULT 'Clear'",
+            'location': "TEXT DEFAULT 'WNC4'",
+            'camera_status': "TEXT DEFAULT 'No'",
+            'pave_insp': "TEXT DEFAULT ''",
+            'registration': "TEXT DEFAULT ''",
+            'insurance': "TEXT DEFAULT ''",
+            'return_date': "TEXT DEFAULT ''",
+            'unit_type': "TEXT DEFAULT 'Standard'",
+            'size': "TEXT DEFAULT 'L'",
+            'fuel_card_number': "TEXT DEFAULT ''",
+            'fuel_card_provider': "TEXT DEFAULT ''",
+        }
+        for col_name, col_def in required_cols.items():
+            if col_name not in existing_cols:
+                cursor.execute(f"ALTER TABLE master_vehicles ADD COLUMN {col_name} {col_def}")
+
     def replace_all_vehicles(self, df: pd.DataFrame) -> None:
         """
         Replaces cached master_vehicles with fresh cloud records while preserving
@@ -528,6 +581,7 @@ class DatabaseManager:
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            self._ensure_master_vehicles_schema(cursor)
 
             # Snapshot existing local fuel cards before refresh
             cursor.execute("SELECT vehicle_id, fuel_card_number, fuel_card_provider FROM master_vehicles")

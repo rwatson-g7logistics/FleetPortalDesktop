@@ -35,7 +35,7 @@ def evaluate_vehicle_health(vehicle_data: Dict[Any, Any], db_manager) -> Dict[st
     sop = get_sop_for_provider(prov_name, db_manager)
     # Defaults if SOP is missing
     oil_interval = int(sop.get('oil_pm_interval', 7500))
-    tire_target = int(sop.get('tire_reimburse_miles', 15000))
+    tire_target = int(sop.get('tire_reimburse_miles', 10000))
     tire_alert_window = int(sop.get('tire_warning_window', 1000))
     tire_early_alert = max(0, tire_target - tire_alert_window)
     brake_interval = int(sop.get('brake_check_interval', 18000))
@@ -255,7 +255,7 @@ def get_tire_position_telemetry(vehicle_id: str, current_mileage: int, db_manage
 
     from utils.provider_sop import get_sop_for_provider
     v_sop = get_sop_for_provider(prov_tag, db_manager)
-    t_target = int(v_sop.get('tire_reimburse_miles', 15000))
+    t_target = int(v_sop.get('tire_reimburse_miles', 10000))
     t_early = max(0, t_target - int(v_sop.get('tire_warning_window', 1000)))
 
     results = {}

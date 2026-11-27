@@ -7,21 +7,21 @@ subsystem milestones (Oil, Brakes, Alignment), live repair taxonomy summaries,
 and handles yard/road-call inspections with direct Google Drive archival.
 """
 
-import os
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Optional
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QFrame, QGridLayout, QDialog, QSpinBox, QComboBox, 
-    QCheckBox, QRadioButton, QButtonGroup, QMessageBox, QLineEdit, QTextEdit
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QFrame, QGridLayout, QDialog, QSpinBox, QComboBox,
+    QCheckBox, QRadioButton, QButtonGroup, QMessageBox
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QColor
+from PySide6.QtGui import QFont
 
 from db_manager import DatabaseManager
 from utils.platform_helper import get_default_font_family, get_app_data_directory
 from utils.service_tracker import get_tire_position_telemetry, get_subsystem_milestones
+from utils.spell_checker import SpellCheckLineEdit, SpellCheckTextEdit
 from utils.telemetry_sync import link_brake_spinboxes
 from utils.pdf_builder import create_service_report_pdf
 from cloud_sync import upload_unit_file_to_drive_sync
@@ -40,12 +40,15 @@ class InHouseInspectionDialog(QDialog):
 
         with self.db.get_connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT make, mileage FROM master_vehicles WHERE vehicle_id = ? OR vehicle_id LIKE ?", (self.vehicle_id, f"%_{self.clean_uid}"))
+            cur.execute(
+                "SELECT make, mileage FROM master_vehicles WHERE vehicle_id = ? OR vehicle_id LIKE ?",
+                (self.vehicle_id, f"%_{self.clean_uid}")
+            )
             row = cur.fetchone()
             self.vehicle_make = row['make'] if row else "Ford"
             self.cur_mileage = row['mileage'] if row else 0
 
-        self.setWindowTitle(f"In-House Yard Inspection — Unit {self.clean_uid}")
+        self.setWindowTitle(f"In-House Inspection & Repair — Unit {self.clean_uid}")
         self.setFixedSize(540, 600)
         self.setStyleSheet("background-color: #1E1E2E; color: #CDD6F4;")
         self.init_ui()
@@ -55,7 +58,7 @@ class InHouseInspectionDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
-        lbl_hdr = QLabel(f"🛠️ <b>In-House Safety & Wear Inspection: Unit {self.clean_uid}</b>")
+        lbl_hdr = QLabel(f"🛠️ <b>In-House Safety &amp; Wear Inspection: Unit {self.clean_uid}</b>")
         lbl_hdr.setFont(QFont(get_default_font_family(), 12, QFont.Weight.Bold))
         lbl_hdr.setStyleSheet("color: #89B4FA;")
         layout.addWidget(lbl_hdr)
@@ -82,10 +85,22 @@ class InHouseInspectionDialog(QDialog):
         radio_lay.addStretch()
         loc_lay.addLayout(radio_lay)
 
-        self.txt_loc_detail = QLineEdit()
-        self.txt_loc_detail.setPlaceholderText("Road-Call Address") # Lets make this Required if On Route is selected
-        self.txt_loc_detail.setFixedHeight(28)
-        self.txt_loc_detail.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 4px; padding-left: 6px;")
+        # Dynamic Road-Call Address container (Hidden when On Yard, Mandatory when On Route)
+        self.lbl_loc_prompt = QLabel("Breakdown Address / Route Location*:")
+        self.lbl_loc_prompt.setStyleSheet("color: #F9E2AF; font-size: 11px; font-weight: bold;")
+        self.lbl_loc_prompt.setVisible(False)
+
+        self.txt_loc_detail = SpellCheckLineEdit()
+        self.txt_loc_detail.setPlaceholderText("e.g. 1245 Western Blvd, Mile Marker 42, Customer Lot...")
+        self.txt_loc_detail.setFixedHeight(30)
+        self.txt_loc_detail.setStyleSheet(
+            "background-color: #313244; color: #CDD6F4; border: 1px solid #45475A; border-radius: 4px; padding-left: 6px;"
+        )
+        self.txt_loc_detail.setVisible(False)
+
+        self.radio_route.toggled.connect(self.toggle_route_location)
+
+        loc_lay.addWidget(self.lbl_loc_prompt)
         loc_lay.addWidget(self.txt_loc_detail)
         layout.addWidget(loc_box)
 
@@ -96,20 +111,23 @@ class InHouseInspectionDialog(QDialog):
         tread_lay.setContentsMargins(10, 8, 10, 8)
         tread_lay.setSpacing(6)
 
-        lbl_tread_title = QLabel("<b>🛞 4-Corner Tire Inspection (Tread Depth & Swaps):</b>")
+        lbl_tread_title = QLabel("<b>🛞 4-Corner Tire Inspection (Tread Depth &amp; Swaps):</b>")
         lbl_tread_title.setStyleSheet("color: #89B4FA;")
         tread_lay.addWidget(lbl_tread_title)
 
         grid_tires = QGridLayout()
         grid_tires.setSpacing(8)
 
-        # Fetch current depths
         cur_t_data = get_tire_position_telemetry(self.vehicle_id, self.cur_mileage, self.db)
         self.corner_widgets = {}
 
         spin_style = "background-color: #313244; color: #CDD6F4; border: 1px solid #45475A; border-radius: 4px; padding-left: 4px;"
-        coords = {'DF': (0, 0, "Driver Front [DF]"), 'PF': (0, 1, "Passenger Front [PF]"),
-                  'DR': (1, 0, "Driver Rear [DR]"), 'PR': (1, 1, "Passenger Rear [PR]")}
+        coords = {
+            'DF': (0, 0, "Driver Front [DF]"),
+            'PF': (0, 1, "Passenger Front [PF]"),
+            'DR': (1, 0, "Driver Rear [DR]"),
+            'PR': (1, 1, "Passenger Rear [PR]")
+        }
 
         for pos, (r, c, name) in coords.items():
             cell_frame = QFrame()
@@ -163,7 +181,18 @@ class InHouseInspectionDialog(QDialog):
         parts_row = QHBoxLayout()
         parts_row.addWidget(QLabel("Part:"))
         self.cmb_parts = QComboBox()
-        self.cmb_parts.addItems(["None", "Wiper Blades", "Headlight/Bulb", "Engine Oil (Top-off)", "Coolant", "Air Filter"])
+        self.cmb_parts.addItems([
+            "None",
+            "Wiper Blades",
+            "Washer Fluid (Jug)",
+            "Headlight / Bulb",
+            "Left Tail Light Housing",
+            "Right Tail Light Housing",
+            "Left Side Mirror Assembly",
+            "Right Side Mirror Assembly",
+            "Engine Oil (Quart)",
+            "Coolant (Jug)"
+        ])
         self.cmb_parts.setFixedHeight(28)
         self.cmb_parts.setStyleSheet(spin_style)
         parts_row.addWidget(self.cmb_parts, stretch=2)
@@ -183,7 +212,7 @@ class InHouseInspectionDialog(QDialog):
 
         # 4. Notes
         layout.addWidget(QLabel("Inspection & Repair Notes:"))
-        self.txt_notes = QTextEdit()
+        self.txt_notes = SpellCheckTextEdit()
         self.txt_notes.setFixedHeight(50)
         self.txt_notes.setPlaceholderText("Condition found, repairs completed, technician notes...")
         self.txt_notes.setStyleSheet("background-color: #181825; color: #CDD6F4; border: 1px solid #45475A; border-radius: 6px;")
@@ -205,11 +234,32 @@ class InHouseInspectionDialog(QDialog):
         btns.addWidget(btn_save)
         layout.addLayout(btns)
 
+    def toggle_route_location(self, is_route: bool) -> None:
+        """Dynamically reveals or hides the breakdown location field."""
+        self.lbl_loc_prompt.setVisible(is_route)
+        self.txt_loc_detail.setVisible(is_route)
+        if is_route:
+            self.txt_loc_detail.setFocus()
+        else:
+            self.txt_loc_detail.clear()
+
     def commit_entry(self) -> None:
         today_str = datetime.now().strftime("%Y-%m-%d")
-        loc_type = "On Yard" if self.radio_yard.isChecked() else "On Route"
-        loc_detail = self.txt_loc_detail.text().strip()
-        location_record = f"{loc_type} ({loc_detail})" if loc_detail else loc_type
+
+        # 1. Location Validation
+        if self.radio_route.isChecked():
+            loc_detail = self.txt_loc_detail.text().strip()
+            if not loc_detail:
+                QMessageBox.warning(
+                    self,
+                    "Location Required",
+                    "An address or breakdown location is mandatory when logging an On-Route (Road Call) repair."
+                )
+                self.txt_loc_detail.setFocus()
+                return
+            location_record = f"On Route ({loc_detail})"
+        else:
+            location_record = "On Yard"
 
         replaced_positions = []
         depth_values = {}
@@ -218,21 +268,23 @@ class InHouseInspectionDialog(QDialog):
             if w['chk'].isChecked():
                 replaced_positions.append(pos)
 
-        # Determine Service Title
+        # Keep 'Tire' keyword in service_type so SQLite telemetry updates 4-corner tread cards
         if replaced_positions:
             pos_joined = ", ".join(replaced_positions)
             svc_type = f"Tire Replacement ({pos_joined})"
-            # Deduct inventory for replaced tires
             self.db.auto_deduct_inventory("Tires", "Tire Replacement", len(replaced_positions), self.vehicle_make)
         else:
-            svc_type = "Yard Safety & Tread Audit"
+            svc_type = "Tire & Yard Safety Audit"
 
         # Check unit tire cost from inventory
         tire_cost_total = 0.0
         if replaced_positions:
             with self.db.get_connection() as conn:
                 cur = conn.cursor()
-                cur.execute("SELECT notes FROM inventory WHERE category = 'Tires' AND item_name LIKE ?", (f"%{self.vehicle_make}%",))
+                cur.execute(
+                    "SELECT notes FROM inventory WHERE category = 'Tires' AND item_name LIKE ?",
+                    (f"%{self.vehicle_make}%",)
+                )
                 row = cur.fetchone()
                 if row and row['notes']:
                     try:
@@ -251,7 +303,6 @@ class InHouseInspectionDialog(QDialog):
 
         full_notes = f"[{location_record}] {notes_body}".strip()
 
-        # Insert inspection record into SQLite service_logs (Marked as Out of Pocket)
         service_data = {
             "vehicle_id": self.vehicle_id,
             "vin": "",
@@ -397,7 +448,10 @@ class BrakeInspectionDialog(QDialog):
         today_str = datetime.now().strftime("%Y-%m-%d")
         with self.db.get_connection() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT mileage FROM master_vehicles WHERE vehicle_id = ? OR vehicle_id LIKE ?", (self.vehicle_id, f"%_{self.clean_uid}"))
+            cur.execute(
+                "SELECT mileage FROM master_vehicles WHERE vehicle_id = ? OR vehicle_id LIKE ?",
+                (self.vehicle_id, f"%_{self.clean_uid}")
+            )
             row = cur.fetchone()
             cur_mil = row['mileage'] if row else 0
 
@@ -408,9 +462,14 @@ class BrakeInspectionDialog(QDialog):
             "service_type": "Brake Inspection",
             "mileage": cur_mil,
             "vendor": "In-House Shop",
+            "location": "On Yard",
             "invoice_num": "IN-HOUSE",
             "cost": 0.0,
-            "notes": f"In-Shop Audit: Front {self.spin_f_mm.value()}mm ({self.spin_f_pct.value()}%), Rear {self.spin_r_mm.value()}mm ({self.spin_r_pct.value()}%), Rotors: {self.cmb_rotors.currentText()}",
+            "notes": (
+                f"In-Shop Audit: Front {self.spin_f_mm.value()}mm ({self.spin_f_pct.value()}%), "
+                f"Rear {self.spin_r_mm.value()}mm ({self.spin_r_pct.value()}%), "
+                f"Rotors: {self.cmb_rotors.currentText()}"
+            ),
             "payment_route": "Out of Pocket",
             "tire_count": 0,
             "tire_positions": "N/A",
@@ -434,14 +493,14 @@ class BrakeInspectionDialog(QDialog):
                 local_filepath=local_slip_path,
                 drive_filename=slip_name,
                 vehicle_id=self.vehicle_id,
-                sub_category="Service/Inhouse"
+                sub_category="Service/InHouse"
             )
         except Exception as e:
             print(f"[BRAKE SLIP NOTICE] Local slip saved, cloud upload deferred: {e}")
 
         QMessageBox.information(
-            self, "Brakes Logged", 
-            f"✅ Brake audit saved successfully.\n• Cloud Archive: Unit Records / {self.vehicle_id} / Service / Inhouse"
+            self, "Brakes Logged",
+            f"✅ Brake audit saved successfully.\n• Cloud Archive: Unit Records / {self.vehicle_id} / Service / InHouse"
         )
         self.accept()
 
@@ -458,8 +517,6 @@ class UnitServiceView(QWidget):
         self.vehicle_id = str(vehicle_id)
         self.clean_uid = self.vehicle_id.split('_')[-1]
         self.v_data = {}
-
-        # DYNAMIC LABEL REGISTRY: Stores references so UI updates without reloading
         self.tire_card_labels = {}
 
         self.load_vehicle()
@@ -490,7 +547,7 @@ class UnitServiceView(QWidget):
 
         hdr_layout.addSpacing(12)
 
-        lbl_title = QLabel(f"🛠️ In-House Inspection & Telemetry — Unit {self.clean_uid}")
+        lbl_title = QLabel(f"🛠️ In-House Inspection &amp; Telemetry — Unit {self.clean_uid}")
         lbl_title.setFont(QFont(get_default_font_family(), 16, QFont.Weight.Bold))
         lbl_title.setStyleSheet("color: #CDD6F4;")
         hdr_layout.addWidget(lbl_title)
@@ -503,7 +560,7 @@ class UnitServiceView(QWidget):
         self.lbl_odo.setStyleSheet("color: #89B4FA; padding-right: 10px;")
         hdr_layout.addWidget(self.lbl_odo)
 
-        btn_inspect = QPushButton("📋 Yard Inspection")
+        btn_inspect = QPushButton("🛠️ Inspection / Repair")
         btn_inspect.setFixedHeight(34)
         btn_inspect.setStyleSheet("background-color: #89B4FA; color: #11111B; font-weight: bold; border-radius: 6px; padding: 0 14px;")
         btn_inspect.clicked.connect(lambda: self.open_tire_dialog(None))
@@ -528,7 +585,7 @@ class UnitServiceView(QWidget):
         tire_layout.setContentsMargins(14, 12, 14, 12)
         tire_layout.setSpacing(10)
 
-        lbl_tire_hdr = QLabel("🛞 Tire Wear & Provider SOP Matrix (Two-Clock)")
+        lbl_tire_hdr = QLabel("🛞 Tire Wear &amp; Provider SOP Matrix (Two-Clock)")
         lbl_tire_hdr.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
         lbl_tire_hdr.setStyleSheet("color: #89B4FA; border: none;")
         tire_layout.addWidget(lbl_tire_hdr)
@@ -569,7 +626,6 @@ class UnitServiceView(QWidget):
             box_lay.addWidget(btn_audit)
 
             tire_grid.addWidget(box, r, c)
-            # Store label references for live updates
             self.tire_card_labels[pos_code] = {'sop': lbl_sop, 'depth': lbl_depth, 'meta': lbl_meta}
 
         tire_layout.addLayout(tire_grid)
@@ -657,7 +713,7 @@ class UnitServiceView(QWidget):
         tax_layout.addLayout(tax_row)
         main_layout.addWidget(self.taxonomy_frame)
 
-        # 4. Unified Interactive Maintenance Table (Replaces old duplicate table)
+        # 4. Unified Interactive Maintenance Table
         lbl_tbl_hdr = QLabel("Maintenance History (Double-click any record to open Report/Slip)")
         lbl_tbl_hdr.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
         lbl_tbl_hdr.setStyleSheet("color: #89B4FA; margin-top: 4px;")
@@ -666,7 +722,6 @@ class UnitServiceView(QWidget):
         self.history_widget = MaintenanceHistoryWidget(self.db, self.vehicle_id, parent=self)
         main_layout.addWidget(self.history_widget, stretch=1)
 
-        # Initial data render
         self.refresh_telemetry()
 
     def refresh_telemetry(self) -> None:
@@ -731,14 +786,23 @@ class UnitServiceView(QWidget):
                 if "diag" in st: tax_counts["Diag"] += 1
                 if "repair" in st or "other" in st: tax_counts["General"] += 1
 
-        self.lbl_tax_cats.setText(f"<b>Categories:</b> PMs: <span style='color:#A6E3A1;'>{tax_counts['PM']}</span> | Tires: <span style='color:#F9E2AF;'>{tax_counts['Tires']}</span> | Brakes: <span style='color:#F38BA8;'>{tax_counts['Brakes']}</span> | Diag: <span style='color:#89B4FA;'>{tax_counts['Diag']}</span> | General: <span style='color:#CDD6F4;'>{tax_counts['General']}</span>")
-        self.lbl_tax_split.setText(f"<b>Operations:</b> In-House: <span style='color:#A6E3A1;'>{inhouse_cnt}</span> | Commercial Shop: <span style='color:#89B4FA;'>{shop_cnt}</span> | Spend: <span style='color:#A6E3A1; font-weight:bold;'>${total_spend:,.2f}</span>")
+        self.lbl_tax_cats.setText(
+            f"<b>Categories:</b> PMs: <span style='color:#A6E3A1;'>{tax_counts['PM']}</span> | "
+            f"Tires: <span style='color:#F9E2AF;'>{tax_counts['Tires']}</span> | "
+            f"Brakes: <span style='color:#F38BA8;'>{tax_counts['Brakes']}</span> | "
+            f"Diag: <span style='color:#89B4FA;'>{tax_counts['Diag']}</span> | "
+            f"General: <span style='color:#CDD6F4;'>{tax_counts['General']}</span>"
+        )
+        self.lbl_tax_split.setText(
+            f"<b>Operations:</b> In-House: <span style='color:#A6E3A1;'>{inhouse_cnt}</span> | "
+            f"Commercial Shop: <span style='color:#89B4FA;'>{shop_cnt}</span> | "
+            f"Spend: <span style='color:#A6E3A1; font-weight:bold;'>${total_spend:,.2f}</span>"
+        )
 
-        # 4. Refresh Unified History Table
         self.history_widget.refresh()
 
     def open_tire_dialog(self, pos_code: Optional[str] = None) -> None:
-        """Opens the full 4-corner in-house yard inspection and repair dialog."""
+        """Opens the full 4-corner in-house inspection and repair dialog."""
         dialog = InHouseInspectionDialog(
             db_manager=self.db,
             vehicle_id=self.vehicle_id,
@@ -747,14 +811,15 @@ class UnitServiceView(QWidget):
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_telemetry()
-            if hasattr(self.window(), 'fleet_view'):
-                self.window().fleet_view.refresh_data()
+            fleet_v = getattr(self.window(), 'fleet_view', None)
+            if fleet_v and hasattr(fleet_v, 'refresh_data'):
+                fleet_v.refresh_data()
 
     def open_brake_dialog(self) -> None:
         """Opens brake friction material and rotor inspection modal."""
         dialog = BrakeInspectionDialog(db_manager=self.db, vehicle_id=self.vehicle_id, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            # LIVE INSTANT REFRESH
             self.refresh_telemetry()
-            if hasattr(self.window(), 'fleet_view'):
-                self.window().fleet_view.refresh_data()
+            fleet_v = getattr(self.window(), 'fleet_view', None)
+            if fleet_v and hasattr(fleet_v, 'refresh_data'):
+                fleet_v.refresh_data()

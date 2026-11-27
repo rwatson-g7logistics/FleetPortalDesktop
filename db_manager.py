@@ -221,7 +221,7 @@ class DatabaseManager:
                 CREATE TABLE IF NOT EXISTS lookup_provider_sops (
                     provider_name TEXT PRIMARY KEY,
                     oil_pm_interval INTEGER DEFAULT 7500,
-                    tire_reimburse_miles INTEGER DEFAULT 15000,
+                    tire_reimburse_miles INTEGER DEFAULT 10000,
                     tire_warning_window INTEGER DEFAULT 1000,
                     brake_check_interval INTEGER DEFAULT 18000,
                     alignment_interval INTEGER DEFAULT 15000,
@@ -231,13 +231,13 @@ class DatabaseManager:
 
             # Default Vendor SOP Matrix
             default_sops = [
-                ("Merchants", 5000, 15000, 1000, 18000, 15000, "Quarterly PM cycle; strict 15k tire coverage"),
-                ("Kingbee", 7000, 15000, 1000, 20000, 15000, "7k PM window; 15k tire claim authorization required"),
-                ("AMZN", 5000, 15000, 1000, 15000, 15000, "Strict safety audits; A-PM every 5k"),
-                ("U-Haul", 7500, 15000, 1000, 18000, 15000, "Rental maintenance terms"),
-                ("Budget", 7500, 15000, 1000, 18000, 15000, "Rental maintenance terms"),
-                ("Enterprise", 7500, 15000, 1000, 18000, 15000, "Rental maintenance terms"),
-                ("Other", 7500, 15000, 1000, 18000, 15000, "Standard fleet defaults")
+                ("Merchants", 5000, 10000, 1000, 18000, 15000, "Quarterly PM cycle; strict 10k tire coverage"),
+                ("Kingbee", 7000, 10000, 1000, 20000, 15000, "7k PM window; 10k tire claim authorization required"),
+                ("AMZN", 5000, 10000, 1000, 15000, 15000, "Strict safety audits; A-PM every 5k"),
+                ("U-Haul", 7500, 10000, 1000, 18000, 15000, "Rental maintenance terms"),
+                ("Budget", 7500, 10000, 1000, 18000, 15000, "Rental maintenance terms"),
+                ("Enterprise", 7500, 10000, 1000, 18000, 15000, "Rental maintenance terms"),
+                ("Other", 7500, 10000, 1000, 18000, 15000, "Standard fleet defaults")
             ]
             cursor.executemany("""
                 INSERT OR IGNORE INTO lookup_provider_sops (
@@ -362,7 +362,7 @@ class DatabaseManager:
             return {
                 "provider_name": canonical_prov,
                 "oil_pm_interval": 7500,
-                "tire_reimburse_miles": 15000,
+                "tire_reimburse_miles": 10000,
                 "tire_warning_window": 1000,
                 "brake_check_interval": 18000,
                 "alignment_interval": 15000,
@@ -381,7 +381,7 @@ class DatabaseManager:
             """, (
                 sop_data.get('provider_name', 'Other').strip(),
                 int(sop_data.get('oil_pm_interval', 7500)),
-                int(sop_data.get('tire_reimburse_miles', 15000)),
+                int(sop_data.get('tire_reimburse_miles', 10000)),
                 int(sop_data.get('tire_warning_window', 1000)),
                 int(sop_data.get('brake_check_interval', 18000)),
                 int(sop_data.get('alignment_interval', 15000)),

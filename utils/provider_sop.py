@@ -170,7 +170,7 @@ class ProviderSOPEditDialog(QDialog):
             return
         sop = self.db.get_provider_sop(provider_name)
         self.spin_pm.setValue(int(sop.get('oil_pm_interval', 7500)))
-        self.spin_tire_reimburse.setValue(int(sop.get('tire_reimburse_miles', 15000)))
+        self.spin_tire_reimburse.setValue(int(sop.get('tire_reimburse_miles', 10000)))
         self.spin_tire_window.setValue(int(sop.get('tire_warning_window', 1000)))
         self.spin_brakes.setValue(int(sop.get('brake_check_interval', 18000)))
         self.txt_notes.setPlainText(str(sop.get('notes', '')))

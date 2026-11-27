@@ -3,13 +3,14 @@ views/service_view.py
 ---------------------
 Service Logging & Maintenance Entry View for G7 Fleet Portal Desktop.
 Provides dynamic service categorization, shop/vendor selection, component wear tracking,
-automatic inventory deduction, and direct Google Drive PDF upload.
+automatic inventory deduction, single-source PDF compilation, and Google Drive upload.
 """
 
-from typing import List, Dict, Any, Optional
+import os
+from typing import List, Dict, Any
 from PySide6.QtWidgets import (
     QGridLayout, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QComboBox, QDoubleSpinBox, QSpinBox, QTextEdit,
+    QPushButton, QComboBox, QDoubleSpinBox, QSpinBox,
     QCheckBox, QGroupBox, QFileDialog, QMessageBox, QFrame, QScrollArea
 )
 from PySide6.QtCore import Qt, Signal
@@ -18,14 +19,14 @@ from PySide6.QtGui import QFont
 from db_manager import DatabaseManager
 from utils.platform_helper import get_app_data_directory, get_default_font_family
 from utils.pdf_builder import create_service_report_pdf
+from utils.spell_checker import SpellCheckTextEdit, SpellCheckLineEdit
 from utils.date_picker import DatePickerEdit
-from config import SUBFOLDER_SERVICE_REPORTS
-from cloud_sync import upload_file_to_drive_sync
 from utils.telemetry_sync import link_brake_spinboxes
+from cloud_sync import upload_unit_file_to_drive_sync
 
 
 class ServiceFormView(QWidget):
-    """Interactive service logging form with dynamic tire inputs and auto-inventory triggers."""
+    """Interactive service logging form with dynamic tire inputs and single-source PDF output."""
 
     service_logged = Signal(str)
     cancel_requested = Signal()
@@ -85,7 +86,7 @@ class ServiceFormView(QWidget):
         # Row A: Date Picker & Mileage
         row_a = QHBoxLayout()
         row_a.addWidget(QLabel("Service Date:"))
-        
+
         self.txt_date = DatePickerEdit(placeholder="YYYY-MM-DD", date_format="yyyy-MM-dd", default_today=True)
         self.txt_date.setFixedHeight(35)
         self.txt_date.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 6px; padding-left: 8px;")
@@ -137,7 +138,6 @@ class ServiceFormView(QWidget):
         svc_grid.setVerticalSpacing(12)
         svc_grid.setHorizontalSpacing(20)
 
-        # Checkbox Definitions
         self.chk_type_a = QCheckBox("A Service (Oil/Filter/Rotation)")
         self.chk_type_b = QCheckBox("B Service (Comprehensive)")
         self.chk_diagnostics = QCheckBox("General Diagnostics")
@@ -146,19 +146,17 @@ class ServiceFormView(QWidget):
         self.chk_repair = QCheckBox("General Repair / Other")
         self.chk_tires.toggled.connect(self.toggle_tire_section)
 
-        # Row 0: Scheduled PM & Diagnostics
         svc_grid.addWidget(self.chk_type_a, 0, 0)
         svc_grid.addWidget(self.chk_type_b, 0, 1)
         svc_grid.addWidget(self.chk_diagnostics, 0, 2)
 
-        # Row 1: Wear Items & Repairs
         svc_grid.addWidget(self.chk_tires, 1, 0)
         svc_grid.addWidget(self.chk_brakes, 1, 1)
         svc_grid.addWidget(self.chk_repair, 1, 2)
 
         core_layout.addWidget(svc_types_frame)
 
-        # Row C: Vendor, Location & Invoice Details
+        # Row C: Vendor, Location, Invoice, Cost Type & Amount
         row_c = QHBoxLayout()
         row_c.addWidget(QLabel("Vendor / Shop:"))
         self.cmb_vendor = QComboBox()
@@ -168,7 +166,7 @@ class ServiceFormView(QWidget):
         row_c.addWidget(self.cmb_vendor, stretch=2)
 
         row_c.addWidget(QLabel("Location / Address:"))
-        self.txt_location = QLineEdit()
+        self.txt_location = SpellCheckLineEdit()
         self.txt_location.setPlaceholderText("Shop address or On-Route location")
         self.txt_location.setFixedHeight(35)
         self.txt_location.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 6px; padding-left: 8px;")
@@ -240,7 +238,7 @@ class ServiceFormView(QWidget):
         tread_layout.addStretch()
         wear_layout.addWidget(tread_frame)
 
-        # B. Tire Replacement Details (Container toggled by "Tires" checkbox)
+        # B. Tire Replacement Details (Toggled by "Tires" checkbox)
         self.frame_tire_replace = QFrame()
         self.frame_tire_replace.setStyleSheet("background-color: #181825; border: 1px dashed #45475A; border-radius: 6px;")
         self.frame_tire_replace.setVisible(False)
@@ -331,30 +329,29 @@ class ServiceFormView(QWidget):
         brake_layout.addStretch()
         wear_layout.addWidget(brake_frame)
 
-        # Wire Two-Way Bi-Directional MM <-> % Converters
         link_brake_spinboxes(self.spin_brake_f_mm, self.spin_brake_f_pct)
         link_brake_spinboxes(self.spin_brake_r_mm, self.spin_brake_r_pct)
 
         layout.addWidget(grp_wear)
 
         # --- 3. REPAIR DETAILS & ATTACHMENTS ---
-        grp_details = QGroupBox("2. Technical Description & Files")
+        grp_details = QGroupBox("3. Technical Description & Invoice Merge")
         grp_details.setStyleSheet(grp_core.styleSheet())
         details_layout = QVBoxLayout(grp_details)
 
         details_layout.addWidget(QLabel("Reported Issue (What went wrong?):"))
-        self.txt_issue = QTextEdit()
+        self.txt_issue = SpellCheckTextEdit()
         self.txt_issue.setFixedHeight(60)
         self.txt_issue.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 6px;")
         details_layout.addWidget(self.txt_issue)
 
         details_layout.addWidget(QLabel("Repair Performed (What was fixed/replaced?):"))
-        self.txt_repair = QTextEdit()
+        self.txt_repair = SpellCheckTextEdit()
         self.txt_repair.setFixedHeight(60)
         self.txt_repair.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 6px;")
         details_layout.addWidget(self.txt_repair)
 
-        btn_files = QPushButton("📎 Attach Invoice PDFs / Photos")
+        btn_files = QPushButton("📎 Attach Invoice PDFs / Photos (Merged into Single Work Order)")
         btn_files.setFixedHeight(35)
         btn_files.setStyleSheet("background-color: #45475A; color: #CDD6F4; border-radius: 6px;")
         btn_files.clicked.connect(self.attach_files)
@@ -405,10 +402,12 @@ class ServiceFormView(QWidget):
         )
         if files:
             self.selected_files = files
-            self.lbl_files.setText(f"Attached {len(files)} file(s): " + ", ".join([f.split('/')[-1] for f in files]))
+            self.lbl_files.setText(
+                f"Attached {len(files)} file(s): " + ", ".join(os.path.basename(f) for f in files)
+            )
 
     def save_service_log(self) -> None:
-        """Validates input, persists record, updates inventory, and uploads report PDF to Google Drive."""
+        """Validates input, persists record, deducts inventory, compiles unified PDF, and uploads to Drive."""
         selected_types = []
         if self.chk_type_a.isChecked(): selected_types.append("A Service")
         if self.chk_type_b.isChecked(): selected_types.append("B Service")
@@ -417,34 +416,35 @@ class ServiceFormView(QWidget):
         if self.chk_brakes.isChecked(): selected_types.append("Brakes")
         if self.chk_repair.isChecked(): selected_types.append("Repair / Other")
 
-        svc_type_str = ", ".join(selected_types)
         invoice = self.txt_invoice.text().strip()
         issue = self.txt_issue.toPlainText().strip()
         repair = self.txt_repair.toPlainText().strip()
 
-        # Input validation
         if not selected_types or not invoice or not issue or not repair:
-            QMessageBox.critical(self, "Validation Error", "Service Type, Invoice #, Reported Issue, and Repair Performed are all mandatory.")
+            QMessageBox.critical(
+                self,
+                "Validation Error",
+                "Service Type, Invoice #, Reported Issue, and Repair Performed are all mandatory."
+            )
             return
 
         tire_cnt = self.spin_tire_cnt.value() if self.chk_tires.isChecked() else 0
-        
+
         pos_list = []
-        if self.chk_pos_df.isChecked(): pos_list.append("DF")
-        if self.chk_pos_pf.isChecked(): pos_list.append("PF")
-        if self.chk_pos_dr.isChecked(): pos_list.append("DR")
-        if self.chk_pos_pr.isChecked(): pos_list.append("PR")
+        if self.chk_tires.isChecked():
+            if self.chk_pos_df.isChecked(): pos_list.append("DF")
+            if self.chk_pos_pf.isChecked(): pos_list.append("PF")
+            if self.chk_pos_dr.isChecked(): pos_list.append("DR")
+            if self.chk_pos_pr.isChecked(): pos_list.append("PR")
         pos_str = ", ".join(pos_list) if pos_list else "N/A"
 
-        # Join selected checkboxes into comma-separated string
-        svc_type_str = ", ".join(selected_types) if selected_types else "General Service"
-
-        # Resolve vehicle dictionary reference safely
+        svc_type_str = ", ".join(selected_types)
         v_dict = getattr(self, 'vehicle', None) or getattr(self, 'vehicle_data', {})
+        target_vid = str(v_dict.get('vehicle_id', '') or 'UNK')
 
         # 1. Save to Local SQLite Cache & Mutation Queue
         service_data = {
-            "vehicle_id": v_dict.get('vehicle_id', ''),
+            "vehicle_id": target_vid,
             "vin": v_dict.get('vin', ''),
             "date": self.txt_date.text().strip(),
             "service_type": svc_type_str,
@@ -453,7 +453,7 @@ class ServiceFormView(QWidget):
             "location": self.txt_location.text().strip() or "Commercial Shop",
             "invoice_num": invoice,
             "cost": self.spin_cost.value(),
-            "payment_route": self.cmb_payment_route.currentText() if hasattr(self, 'cmb_payment_route') else "Provider",
+            "payment_route": self.cmb_payment_route.currentText(),
             "notes": f"ISSUE: {issue}\nREPAIR: {repair}",
             "tire_count": tire_cnt,
             "tire_positions": pos_str,
@@ -474,29 +474,25 @@ class ServiceFormView(QWidget):
             service_types=svc_type_str,
             repair_text=f"{issue} {repair}",
             tire_count=tire_cnt,
-            vehicle_make=self.vehicle.get('make', '')
+            vehicle_make=v_dict.get('make', '')
         )
 
-        # 3. Generate Local PDF Report
+        # 3. Compile Single-Source PDF Report (Summary + Telemetry + Merged Invoices/Photos)
         report_dir = get_app_data_directory() / "Archived_Reports"
-        report_dir.mkdir(exist_ok=True)
-        
-        safe_vid = self.vehicle.get('vehicle_id', 'UNK')
+        report_dir.mkdir(parents=True, exist_ok=True)
+
         safe_date = self.txt_date.text().strip().replace('/', '-')
-        pdf_filename = f"ServiceReport_{safe_vid}_{safe_date}.pdf"
+        pdf_filename = f"ServiceReport_{target_vid}_{safe_date}.pdf"
         local_pdf_path = str(report_dir / pdf_filename)
-        
+
         try:
             create_service_report_pdf(service_data, self.selected_files, local_pdf_path)
         except Exception as e:
             QMessageBox.warning(self, "PDF Compilation Warning", f"Record saved, but local PDF build failed: {str(e)}")
-            self.service_logged.emit(self.vehicle.get('vehicle_id', ''))
+            self.service_logged.emit(target_vid)
             return
 
         # 4. Upload to Google Drive: Unit Records / <vehicle_id> / Service / ShopRepairs
-        from cloud_sync import upload_unit_file_to_drive_sync
-        target_vid = str(v_dict.get('vehicle_id', '') or safe_vid)
-
         upload_ok, drive_link, upload_err = upload_unit_file_to_drive_sync(
             local_filepath=local_pdf_path,
             drive_filename=pdf_filename,

@@ -16,6 +16,8 @@ from PySide6.QtGui import QFont
 from config import APP_TITLE, WINDOW_SIZE, MIN_WINDOW_SIZE, TOKEN_PATH
 from db_manager import DatabaseManager
 from cloud_sync import PushWorker, SyncWorker, DriveUploadWorker, AuthWorker
+from utils.audit_viewer import AuditViewerDialog
+from utils.backup_manager import BackupInspectorDialog, run_sync_backup_now
 from utils.platform_helper import get_default_font_family
 
 from views.fleet_view import FleetView
@@ -96,6 +98,49 @@ class FleetPortalApp(QMainWindow):
             """)
             btn.clicked.connect(lambda _, i=idx: self.switch_view(i))
             sidebar_layout.addWidget(btn)
+
+        self.btn_audit = QPushButton("🛡️ Audit & Revert")
+        self.btn_audit.setFixedHeight(42)
+        self.btn_audit.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
+        self.btn_audit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_audit.setStyleSheet("""
+            QPushButton {
+                background-color: #1E1E2E;
+                color: #F9E2AF;
+                border: 1px solid #45475A;
+                border-radius: 6px;
+                text-align: left;
+                padding-left: 12px;
+                margin-top: 6px;
+            }
+            QPushButton:hover {
+                background-color: #313244;
+                border: 1px solid #F9E2AF;
+            }
+        """)
+        self.btn_audit.clicked.connect(self.open_audit_ledger)
+        sidebar_layout.addWidget(self.btn_audit)
+
+        self.btn_backups = QPushButton("🗄️ Cloud Backups")
+        self.btn_backups.setFixedHeight(42)
+        self.btn_backups.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
+        self.btn_backups.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_backups.setStyleSheet("""
+            QPushButton {
+                background-color: #1E1E2E;
+                color: #89DCEB;
+                border: 1px solid #45475A;
+                border-radius: 6px;
+                text-align: left;
+                padding-left: 12px;
+            }
+            QPushButton:hover {
+                background-color: #313244;
+                border: 1px solid #89DCEB;
+            }
+        """)
+        self.btn_backups.clicked.connect(self.open_backup_inspector)
+        sidebar_layout.addWidget(self.btn_backups)
 
         sidebar_layout.addStretch()
 
@@ -201,6 +246,36 @@ class FleetPortalApp(QMainWindow):
                     }
                 """)
 
+    def open_audit_ledger(self) -> None:
+        audit_dialog = AuditViewerDialog(self.db, mode="full_ledger", parent=self)
+        audit_dialog.exec()
+        self.fleet_view.refresh_data()
+        self.cost_center_view.refresh_data()
+        self.inventory_view.refresh_data()
+
+    def open_backup_inspector(self) -> None:
+        """Opens the Admin-PIN-gated Cross-Machine Cloud Backup Inspector."""
+        dlg = BackupInspectorDialog(self.db, parent=self)
+        dlg.exec()
+        self.fleet_view.refresh_data()
+        self.cost_center_view.refresh_data()
+        self.inventory_view.refresh_data()
+
+    def check_login_audit_digest(self) -> None:
+        """Pops up 100% of changes recorded since this machine's last session."""
+        if getattr(self, "_login_digest_shown", False):
+            return
+        self._login_digest_shown = True
+
+        last_seen = self.db.get_meta("last_seen_audit_ts", "")
+        unseen = self.db.get_audit_logs_since(last_seen)
+        if unseen:
+            dlg = AuditViewerDialog(self.db, mode="login_digest", since_ts=last_seen, parent=self)
+            dlg.exec()
+            self.fleet_view.refresh_data()
+            self.cost_center_view.refresh_data()
+            self.inventory_view.refresh_data()
+
     def show_unit_service_hub(self, vehicle_id: str) -> None:
         self.cleanup_dynamic_views()
         service_hub_view = UnitServiceView(self.db, vehicle_id)
@@ -281,7 +356,7 @@ class FleetPortalApp(QMainWindow):
         self.lbl_status.setText("Syncing with Google Cloud...")
         self.progress_bar.setRange(0, 0)
 
-        self.sync_worker = SyncWorker(self.db)
+        self.sync_worker = SyncWorker(self.db, pre_sync_hook=run_sync_backup_now)
         self.sync_worker.sync_finished.connect(self.on_sync_finished)
         self.sync_worker.vehicles_loaded.connect(self.on_vehicles_loaded)
         self.sync_worker.start()
@@ -321,6 +396,10 @@ class FleetPortalApp(QMainWindow):
                     font-size: 11px;
                 }
             """)
+            self.fleet_view.refresh_data()
+            self.cost_center_view.refresh_data()
+            self.check_login_audit_digest()
+
             # Auto-drain queue and push any offline-created units upstream immediately
             self.trigger_upstream_push()
         else:

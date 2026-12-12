@@ -5,15 +5,17 @@ Handles asynchronous background workers and direct Google API integration.
 Manages bidirectional sync, interactive OAuth, dynamic Google Drive subfolder
 creation, and isolated document uploads.
 """
+from __future__ import annotations
 
 import os
 import json
+import sqlite3
 import gspread
 import pandas as pd
 import urllib.request
 from packaging import version
 from pathlib import Path
-from typing import Optional, Tuple, Any, Dict
+from typing import TYPE_CHECKING, Optional, Tuple, Any, Dict, Callable
 
 # PySide6 is required for GUI dialogs and background threading
 from PySide6.QtCore import QThread, Signal
@@ -30,9 +32,12 @@ from googleapiclient.http import MediaFileUpload
 
 from config import (
     SCOPES, TOKEN_PATH, CREDENTIALS_PATH,
-    FPD_ROOT_FOLDER_ID, STRICT_FOLDER_LOCK, FPD_SHEET_NAME, STRICT_FOLDER_LOCK, APP_VERSION, GITHUB_LATEST_RELEASE_URL
+    FPD_ROOT_FOLDER_ID, STRICT_FOLDER_LOCK, FPD_SHEET_NAME, APP_VERSION, GITHUB_LATEST_RELEASE_URL
 )
-from db_manager import DatabaseManager
+from utils.platform_helper import get_app_data_directory
+
+if TYPE_CHECKING:
+    from db_manager import DatabaseManager
 
 # In-memory folder lookup cache to eliminate redundant Drive API calls
 _FOLDER_CACHE: Dict[Tuple[str, str], str] = {}
@@ -489,7 +494,30 @@ def restore_unit_from_retirement(vehicle_id: str, new_return_date: str, doc_link
     except Exception as e:
         return False, {}, str(e)
 
-def update_cloud_vehicle_mileage(vehicle_id: str, new_mileage: int) -> Tuple[bool, str]:
+def _lookup_local_vehicle_fallback(
+    vehicle_id: str, raw_uid: str, db_manager: Optional[DatabaseManager] = None
+) -> Optional[Dict[str, Any]]:
+    """Fetches a single vehicle dict from db_manager or local SQLite cache for self-healing sync."""
+    if db_manager is not None:
+        df = db_manager.get_all_vehicles()
+    else:
+        db_file = get_app_data_directory() / "data" / "fleet_portal_cache.db"
+        if not db_file.exists():
+            return None
+        with sqlite3.connect(db_file) as conn:
+            df = pd.read_sql_query("SELECT * FROM master_vehicles", conn)
+
+    if df.empty:
+        return None
+    match = df[(df['vehicle_id'] == vehicle_id) | (df['vehicle_id'].str.endswith(f"_{raw_uid}"))]
+    if match.empty:
+        return None
+    return {str(k): v for k, v in match.iloc[0].items()}
+
+
+def update_cloud_vehicle_mileage(
+    vehicle_id: str, new_mileage: int, db_manager: Optional[DatabaseManager] = None
+) -> Tuple[bool, str]:
     """
     Directly updates Column M (Mileage, Column 13) in FPD_Master_Sheet.
     Prevents cache refreshes from rolling back local odometer changes.
@@ -518,11 +546,8 @@ def update_cloud_vehicle_mileage(vehicle_id: str, new_mileage: int) -> Tuple[boo
 
         # Self-healing: if unit is missing in cloud sheet, insert from local cache
         if not target_row_idx:
-            db = DatabaseManager()
-            df = db.get_all_vehicles()
-            match = df[(df['vehicle_id'] == vehicle_id) | (df['vehicle_id'].str.endswith(f"_{raw_uid}"))]
-            if not match.empty:
-                v_data = {str(k): v for k, v in match.iloc[0].items()}
+            v_data = _lookup_local_vehicle_fallback(vehicle_id, raw_uid, db_manager=db_manager)
+            if v_data is not None:
                 v_data['mileage'] = int(new_mileage)
                 ok, _, err = sync_unit_to_fpd_sheet(v_data)
                 if ok:
@@ -560,13 +585,14 @@ def update_cloud_return_date(vehicle_id: str, new_return_date: str) -> Tuple[boo
         return False, str(e)
 
 def update_cloud_compliance_docs(
-    vehicle_id: str, 
-    registration: Optional[str] = None, 
-    insurance: Optional[str] = None, 
-    return_date: Optional[str] = None
+    vehicle_id: str,
+    registration: Optional[str] = None,
+    insurance: Optional[str] = None,
+    return_date: Optional[str] = None,
+    db_manager: Optional[DatabaseManager] = None,
 ) -> Tuple[bool, str]:
     """
-    Directly updates Registration (Col 15), Insurance (Col 16), and/or Return Date (Col 19)
+    Directly updates Registration (Col 15), Insurance (Col 16), and/or Return Date (Col 17)
     in FPD_Master_Sheet. If the unit is missing from the sheet (e.g. added during an expired auth session),
     it automatically self-heals by inserting the complete vehicle record from local SQLite.
     """
@@ -593,11 +619,8 @@ def update_cloud_compliance_docs(
 
         # Self-healing: if unit was never written to Google Sheets, insert from local SQLite
         if not target_row_idx:
-            db = DatabaseManager()
-            df = db.get_all_vehicles()
-            match = df[(df['vehicle_id'] == vehicle_id) | (df['vehicle_id'].str.endswith(f"_{raw_uid}"))]
-            if not match.empty:
-                v_data = {str(k): v for k, v in match.iloc[0].items()}
+            v_data = _lookup_local_vehicle_fallback(vehicle_id, raw_uid, db_manager=db_manager)
+            if v_data is not None:
                 if registration is not None:
                     v_data['registration'] = registration
                 if insurance is not None:
@@ -993,6 +1016,100 @@ def pull_fpd_fuel_card_log() -> Tuple[bool, list, str]:
     """Downstream sync: Pulls all fuel card incident/assignment records from FPD_Fuel_Card_Log."""
     return _pull_sheet_records_by_name("FPD_Fuel_Card_Log")
 
+def sync_audit_log_to_cloud(audit_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """Appends an immutable Old -> New audit record to FPD_Audit_Log in FPD_ROOT_FOLDER_ID."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        sheet_name = "FPD_Audit_Log"
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+
+        headers = [
+            "Timestamp", "Actor", "Machine_ID", "Vehicle_ID", "Target_Label",
+            "Action_Type", "Field_Name", "Old_Value", "New_Value"
+        ]
+
+        if files:
+            ws = client.open_by_key(files[0]['id']).sheet1
+            if not ws.row_values(1):
+                ws.append_row(headers)
+        else:
+            meta = {
+                'name': sheet_name,
+                'mimeType': 'application/vnd.google-apps.spreadsheet',
+                'parents': [FPD_ROOT_FOLDER_ID]
+            }
+            created = service.files().create(body=meta, fields='id').execute()
+            ws = client.open_by_key(created['id']).sheet1
+            ws.append_row(headers)
+
+        row = [
+            str(audit_data.get('timestamp', '')),
+            str(audit_data.get('actor', '')),
+            str(audit_data.get('machine_id', '')),
+            str(audit_data.get('vehicle_id', '')),
+            str(audit_data.get('target_label', '')),
+            str(audit_data.get('action_type', 'UPDATE')),
+            str(audit_data.get('field_name', '')),
+            str(audit_data.get('old_value', '')),
+            str(audit_data.get('new_value', ''))
+        ]
+        ws.append_row(row)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+
+def pull_fpd_audit_log() -> Tuple[bool, list, str]:
+    """Downstream sync: Pulls all audit log rows from FPD_Audit_Log."""
+    return _pull_sheet_records_by_name("FPD_Audit_Log")
+
+def update_cloud_vehicle_field(vehicle_id: str, field_name: str, new_value: Any) -> Tuple[bool, str]:
+    """Updates a single field cell for vehicle_id in MasterSheet (used by Admin Revert)."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        ws, _ = get_or_create_fpd_sheet(service, client)
+        headers = ws.row_values(1)
+        if not headers:
+            return False, f"{FPD_SHEET_NAME} has no header row."
+
+        norm_headers = [h.strip().lower().replace(" ", "_") for h in headers]
+        target_norm = field_name.strip().lower().replace(" ", "_")
+        if target_norm not in norm_headers:
+            return False, f"Column '{field_name}' not found in {FPD_SHEET_NAME}."
+
+        target_col = norm_headers.index(target_norm) + 1
+        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
+        all_rows = ws.get_all_values()
+
+        for r_idx, row in enumerate(all_rows[1:], start=2):
+            if len(row) >= 2:
+                row_uid = str(row[0]).strip()
+                row_prov = str(row[1]).strip()
+                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
+                    ws.update_cell(r_idx, target_col, "" if new_value is None else str(new_value))
+                    return True, ""
+
+        return False, f"Vehicle '{vehicle_id}' not found in {FPD_SHEET_NAME}."
+    except Exception as err:
+        return False, str(err)
+
 def upload_file_to_drive_sync(
     local_filepath: str, 
     drive_filename: str, 
@@ -1217,9 +1334,14 @@ class SyncWorker(QThread):
     sync_finished = Signal(bool, str)
     vehicles_loaded = Signal(int)
 
-    def __init__(self, db_manager: DatabaseManager):
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        pre_sync_hook: Optional[Callable[[Path, str], Tuple[bool, str]]] = None,
+    ):
         super().__init__()
         self.db = db_manager
+        self.pre_sync_hook = pre_sync_hook
 
     def run(self) -> None:
         """Actively reconciles local SQLite cache with Google Sheets on application startup."""
@@ -1248,19 +1370,31 @@ class SyncWorker(QThread):
                 elif a_type == "UPDATE_MILEAGE":
                     ok, _ = update_cloud_vehicle_mileage(
                         payload.get('vehicle_id', ''),
-                        payload.get('mileage', 0)
+                        payload.get('mileage', 0),
+                        db_manager=self.db,
                     )
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
+                elif a_type == "AUDIT_LOG":
+                    ok, _ = sync_audit_log_to_cloud(payload)
                     if ok:
                         self.db.mark_mutation_synced(m_id)
 
             # 2. Pull authoritative cloud fleet
             success, cloud_df, err = pull_fpd_master_sheet()
             if success:
+                if self.pre_sync_hook:
+                    bak_ok, bak_msg = self.pre_sync_hook(self.db.db_path, "startup")
+                    if bak_ok:
+                        print(f"[STARTUP BACKUP] {bak_msg}")
+                    else:
+                        print(f"[STARTUP BACKUP WARNING] {bak_msg}")
+
                 if not cloud_df.empty:
                     self.db.replace_all_vehicles(cloud_df)
                     self.vehicles_loaded.emit(len(cloud_df))
 
-                # 3. Hydrate missing service & fuel card audit logs for multi-machine parity
+                # 3. Hydrate missing service, fuel card & audit logs for multi-machine parity
                 svc_ok, svc_records, svc_err = pull_fpd_service_log()
                 if svc_ok and svc_records:
                     added_svc = self.db.hydrate_service_logs_from_cloud(svc_records)
@@ -1276,6 +1410,14 @@ class SyncWorker(QThread):
                         print(f"[STARTUP SYNC] Hydrated {added_cards} fuel card log(s) from FPD_Fuel_Card_Log.")
                 elif not card_ok:
                     print(f"[STARTUP SYNC WARNING] Fuel card log pull skipped: {card_err}")
+
+                aud_ok, aud_records, aud_err = pull_fpd_audit_log()
+                if aud_ok and aud_records:
+                    added_aud = self.db.hydrate_audit_logs_from_cloud(aud_records)
+                    if added_aud:
+                        print(f"[STARTUP SYNC] Hydrated {added_aud} audit record(s) from FPD_Audit_Log.")
+                elif not aud_ok:
+                    print(f"[STARTUP SYNC WARNING] Audit log pull skipped: {aud_err}")
 
                 self.sync_finished.emit(True, "Cloud Sync: Up to Date")
             else:
@@ -1316,7 +1458,11 @@ class PushWorker(QThread):
 
                 ok = False
                 if a_type == "UPDATE_MILEAGE":
-                    ok, _ = update_cloud_vehicle_mileage(payload.get('vehicle_id', ''), payload.get('mileage', 0))
+                    ok, _ = update_cloud_vehicle_mileage(
+                        payload.get('vehicle_id', ''),
+                        payload.get('mileage', 0),
+                        db_manager=self.db,
+                    )
                 elif a_type == "ADD_UNIT":
                     ok, _, _ = sync_unit_to_fpd_sheet(payload)
                 elif a_type == "LOG_SERVICE":
@@ -1329,6 +1475,8 @@ class PushWorker(QThread):
                     )
                     ok_log, _ = sync_fuel_card_log_to_cloud(payload)
                     ok = ok_card and ok_log
+                elif a_type == "AUDIT_LOG":
+                    ok, _ = sync_audit_log_to_cloud(payload)
                 else:
                     ok = True
 

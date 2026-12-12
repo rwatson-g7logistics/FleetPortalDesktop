@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional
 from config import DB_PATH
 
+from utils.audit_logger import record_audit_event
 from utils.platform_helper import get_app_data_directory
 
 class DatabaseManager:
@@ -168,6 +169,29 @@ class DatabaseManager:
                     status TEXT DEFAULT 'PENDING',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     synced_at TIMESTAMP
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    machine_id TEXT DEFAULT '',
+                    vehicle_id TEXT DEFAULT '',
+                    target_label TEXT DEFAULT '',
+                    action_type TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    old_value TEXT DEFAULT '',
+                    new_value TEXT DEFAULT '',
+                    reverted INTEGER DEFAULT 0
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT DEFAULT ''
                 )
             """)
 
@@ -392,16 +416,26 @@ class DatabaseManager:
             }
 
     def save_provider_sop(self, sop_data: Dict[str, Any]) -> bool:
-        """Inserts or updates a vendor's SOP compliance thresholds."""
+        """Inserts or updates a vendor's SOP compliance thresholds and logs changes."""
+        prov = sop_data.get('provider_name', 'Other').strip()
         with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
+            old_row = cursor.execute(
+                "SELECT * FROM lookup_provider_sops WHERE LOWER(provider_name) = LOWER(?)", (prov,)
+            ).fetchone()
+            old_str = (
+                f"Oil:{old_row['oil_pm_interval']} | Tire:{old_row['tire_reimburse_miles']} | "
+                f"Brake:{old_row['brake_check_interval']}"
+            ) if old_row else ""
+
             cursor.execute("""
                 INSERT OR REPLACE INTO lookup_provider_sops (
                     provider_name, oil_pm_interval, tire_reimburse_miles,
                     tire_warning_window, brake_check_interval, alignment_interval, notes
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (
-                sop_data.get('provider_name', 'Other').strip(),
+                prov,
                 int(sop_data.get('oil_pm_interval', 7500)),
                 int(sop_data.get('tire_reimburse_miles', 10000)),
                 int(sop_data.get('tire_warning_window', 1000)),
@@ -410,7 +444,16 @@ class DatabaseManager:
                 str(sop_data.get('notes', '')).strip()
             ))
             conn.commit()
-            return cursor.rowcount > 0
+            changed = cursor.rowcount > 0
+
+        if changed:
+            new_str = (
+                f"Oil:{sop_data.get('oil_pm_interval', 7500)} | "
+                f"Tire:{sop_data.get('tire_reimburse_miles', 10000)} | "
+                f"Brake:{sop_data.get('brake_check_interval', 18000)}"
+            )
+            self._emit_audit("", f"SOP: {prov}", "sop_thresholds", old_str, new_str, action_type="SOP_UPDATE")
+        return changed
 
     def get_all_provider_sops(self) -> List[Dict[str, Any]]:
         """Retrieves all registered vendor SOP profiles."""
@@ -486,47 +529,92 @@ class DatabaseManager:
                 ))
             conn.commit()
 
-    def _ensure_master_vehicles_schema(self, cursor) -> None:
-        """Adds any missing columns to an existing master_vehicles table before sync."""
-        cursor.execute("PRAGMA table_info(master_vehicles)")
-        existing_cols = {row[1] for row in cursor.fetchall()}
-        if not existing_cols:
-            return
-
-        required_cols = {
-            'unit_id': "TEXT DEFAULT ''",
-            'status': "TEXT DEFAULT 'Active'",
-            'restrictions': "TEXT DEFAULT 'Clear'",
-            'location': "TEXT DEFAULT 'WNC4'",
-            'camera_status': "TEXT DEFAULT 'No'",
-            'pave_insp': "TEXT DEFAULT ''",
-            'registration': "TEXT DEFAULT ''",
-            'insurance': "TEXT DEFAULT ''",
-            'return_date': "TEXT DEFAULT ''",
-            'unit_type': "TEXT DEFAULT 'Standard'",
-            'size': "TEXT DEFAULT 'L'",
-            'fuel_card_number': "TEXT DEFAULT ''",
-            'fuel_card_provider': "TEXT DEFAULT ''",
-        }
-        for col_name, col_def in required_cols.items():
-            if col_name not in existing_cols:
-                cursor.execute(f"ALTER TABLE master_vehicles ADD COLUMN {col_name} {col_def}")
-
     def get_all_vehicles(self) -> pd.DataFrame:
         """Retrieves all cached active vehicles as a Pandas DataFrame."""
         with self.get_connection() as conn:
             return pd.read_sql_query("SELECT * FROM master_vehicles ORDER BY vehicle_id ASC", conn)
 
-    def update_vehicle_mileage(self, vehicle_id: str, new_mileage: int) -> None:
-        """Updates vehicle mileage in SQLite and logs mutation."""
+    def _emit_audit(
+        self,
+        vehicle_id: str,
+        target_label: str,
+        field_name: str,
+        old_value: Any,
+        new_value: Any,
+        action_type: str = "UPDATE",
+    ) -> None:
+        """Records an immutable Old -> New audit entry locally and dispatches cloud sync."""
+        record_audit_event(
+            db_manager=self,
+            vehicle_id=vehicle_id,
+            target_label=target_label,
+            field_name=field_name,
+            old_value=old_value,
+            new_value=new_value,
+            action_type=action_type,
+        )
+
+    def _get_unit_label(self, cursor, vehicle_id: str) -> str:
+        """Resolves a readable unit label like 'AMZN #402' from master_vehicles."""
+        row = cursor.execute(
+            "SELECT provider, unit_id FROM master_vehicles WHERE vehicle_id = ?", (vehicle_id,)
+        ).fetchone()
+        if not row:
+            return vehicle_id
+        prov = str(row["provider"] or "").strip()
+        uid = str(row["unit_id"] or vehicle_id.split("_")[-1]).strip()
+        return f"{prov} #{uid}".strip() if prov else uid
+
+    def update_vehicle_field(
+        self, vehicle_id: str, field_name: str, new_value: Any, action_type: str = "UPDATE"
+    ) -> None:
+        """Updates a single whitelisted column on master_vehicles and logs Old -> New."""
+        allowed_fields = {
+            "status", "restrictions", "location", "camera_status",
+            "registration", "insurance", "return_date", "pave_insp",
+            "plate", "state", "vin", "size", "unit_type", "mileage"
+        }
+        if field_name not in allowed_fields:
+            return
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            row = cursor.execute(
+                f"SELECT provider, unit_id, {field_name} FROM master_vehicles WHERE vehicle_id = ?",
+                (vehicle_id,),
+            ).fetchone()
+            if not row:
+                return
+            old_val = row[field_name]
+            label = f"{row['provider']} #{row['unit_id']}".strip() if row["provider"] else vehicle_id
+            cursor.execute(
+                f"UPDATE master_vehicles SET {field_name} = ? WHERE vehicle_id = ?",
+                (new_value, vehicle_id),
+            )
+            conn.commit()
+
+        self._emit_audit(vehicle_id, label, field_name, old_val, new_value, action_type=action_type)
+
+    def update_vehicle_mileage(self, vehicle_id: str, new_mileage: int) -> None:
+        """Updates vehicle mileage in SQLite, logs Old -> New audit, and queues cloud sync."""
+        old_mileage = 0
+        label = vehicle_id
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT provider, unit_id, mileage FROM master_vehicles WHERE vehicle_id = ?",
+                (vehicle_id,),
+            ).fetchone()
+            if row:
+                old_mileage = int(row["mileage"] or 0)
+                label = f"{row['provider']} #{row['unit_id']}".strip() if row["provider"] else vehicle_id
             cursor.execute(
                 "UPDATE master_vehicles SET mileage = ? WHERE vehicle_id = ?",
                 (new_mileage, vehicle_id)
             )
             conn.commit()
 
+        self._emit_audit(vehicle_id, label, "mileage", old_mileage, new_mileage, action_type="MILEAGE")
         self.enqueue_mutation(
             action_type="UPDATE_MILEAGE",
             target_id=vehicle_id,
@@ -534,12 +622,23 @@ class DatabaseManager:
         )
 
     def save_single_vehicle(self, vehicle_data: Dict[str, Any]) -> None:
-        """Inserts a new unit into SQLite and enqueues sync."""
+        """Inserts a new unit into SQLite, logs ADD_UNIT audit, and enqueues sync."""
+        vid = str(vehicle_data.get('vehicle_id', '')).strip()
+        prov = str(vehicle_data.get('provider', '')).strip()
+        uid = str(vehicle_data.get('unit_id') or vid.split('_')[-1]).strip()
+        label = f"{prov} #{uid}".strip() if prov else vid
+        summary = (
+            f"{vehicle_data.get('year', '')} {vehicle_data.get('make', '')} "
+            f"{vehicle_data.get('model', '')} | VIN: {vehicle_data.get('vin', '')} | "
+            f"Mileage: {vehicle_data.get('mileage', 0)}"
+        ).strip()
+
         df = pd.DataFrame([vehicle_data])
         self.save_vehicles_bulk(df)
+        self._emit_audit(vid, label, "unit_lifecycle", "", f"Added: {summary}", action_type="ADD_UNIT")
         self.enqueue_mutation(
             action_type="ADD_UNIT",
-            target_id=str(vehicle_data.get('vehicle_id', '')),
+            target_id=vid,
             payload=vehicle_data
         )
 
@@ -649,11 +748,22 @@ class DatabaseManager:
             conn.commit()
 
     def retire_vehicle(self, unit_id: str) -> None:
-        """Removes a retired unit from the active roster in SQLite."""
+        """Removes a retired unit from the active roster in SQLite and logs RETIRE_UNIT."""
+        label = unit_id
+        prev_status = "Active"
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT provider, unit_id, status, mileage FROM master_vehicles WHERE vehicle_id = ?",
+                (unit_id,),
+            ).fetchone()
+            if row:
+                label = f"{row['provider']} #{row['unit_id']}".strip() if row["provider"] else unit_id
+                prev_status = f"{row['status'] or 'Active'} ({row['mileage'] or 0} mi)"
             cursor.execute("DELETE FROM master_vehicles WHERE vehicle_id = ?", (unit_id,))
             conn.commit()
+
+        self._emit_audit(unit_id, label, "unit_lifecycle", prev_status, "Retired", action_type="RETIRE_UNIT")
 
     # --- QUEUE MANAGEMENT ---
 
@@ -697,21 +807,29 @@ class DatabaseManager:
         Updates the active fuel card on a vehicle, writes a timestamped audit entry
         to fuel_card_history, and queues a cloud sync mutation.
         """
-        from datetime import datetime
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         clean_new = new_card_number.strip().upper()
         clean_prov = card_provider.strip()
 
+        target_label = vehicle_id
+        from_label = reassigned_from_vid or ""
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
 
-            # 1. Fetch existing card on target unit
-            cursor.execute("SELECT fuel_card_number FROM master_vehicles WHERE vehicle_id = ?", (vehicle_id,))
+            # 1. Fetch existing card & label on target unit
+            cursor.execute(
+                "SELECT provider, unit_id, fuel_card_number FROM master_vehicles WHERE vehicle_id = ?",
+                (vehicle_id,),
+            )
             row = cursor.fetchone()
             old_card = str(row['fuel_card_number'] or '') if row else ''
+            if row and row['provider']:
+                target_label = f"{row['provider']} #{row['unit_id']}".strip()
 
             # 2. If card was pulled from another active unit, clear it there and log transfer
             if reassigned_from_vid and reassigned_from_vid != vehicle_id:
+                from_label = self._get_unit_label(cursor, reassigned_from_vid)
                 cursor.execute("""
                     UPDATE master_vehicles
                     SET fuel_card_number = '', fuel_card_provider = ''
@@ -757,6 +875,16 @@ class DatabaseManager:
                 notes.strip()
             ))
             conn.commit()
+
+        if reassigned_from_vid and reassigned_from_vid != vehicle_id:
+            self._emit_audit(
+                reassigned_from_vid, from_label, "fuel_card_number", clean_new, "", action_type="FUEL_CARD"
+            )
+
+        card_new_display = f"{active_card} ({active_prov})" if active_card else f"Cleared [{action_type}]"
+        self._emit_audit(
+            vehicle_id, target_label, "fuel_card_number", old_card, card_new_display, action_type="FUEL_CARD"
+        )
 
         self.enqueue_mutation(
             action_type="UPDATE_FUEL_CARD",
@@ -936,6 +1064,123 @@ class DatabaseManager:
 
             conn.commit()
         return inserted
+
+    # --- AUDIT LOG & SESSION TRACKING ---
+
+    def insert_audit_entry(self, entry: Dict[str, Any]) -> int:
+        """Writes an audit row to SQLite and enqueues an AUDIT_LOG mutation. Returns queue_id."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO audit_log (
+                    timestamp, actor, machine_id, vehicle_id, target_label,
+                    action_type, field_name, old_value, new_value
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                entry.get("timestamp", ""),
+                entry.get("actor", ""),
+                entry.get("machine_id", ""),
+                entry.get("vehicle_id", ""),
+                entry.get("target_label", ""),
+                entry.get("action_type", "UPDATE"),
+                entry.get("field_name", ""),
+                entry.get("old_value", ""),
+                entry.get("new_value", ""),
+            ))
+            cursor.execute("""
+                INSERT INTO sync_queue (action_type, target_id, payload_json, status)
+                VALUES ('AUDIT_LOG', ?, ?, 'PENDING')
+            """, (str(entry.get("vehicle_id", "")), json.dumps(entry)))
+            queue_id = cursor.lastrowid or 0
+            conn.commit()
+        return queue_id
+
+    def hydrate_audit_logs_from_cloud(self, records: List[Dict[str, Any]]) -> int:
+        """Inserts missing FPD_Audit_Log rows into local SQLite without re-queuing upstream."""
+        if not records:
+            return 0
+
+        inserted = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT timestamp, actor, vehicle_id, field_name, old_value, new_value
+                FROM audit_log
+            """)
+            existing_keys = {
+                (
+                    str(r["timestamp"] or "").strip(),
+                    str(r["actor"] or "").strip(),
+                    str(r["vehicle_id"] or "").strip(),
+                    str(r["field_name"] or "").strip(),
+                    str(r["old_value"] or "").strip(),
+                    str(r["new_value"] or "").strip(),
+                )
+                for r in cursor.fetchall()
+            }
+
+            for rec in records:
+                ts_val = str(rec.get("Timestamp") or rec.get("timestamp") or "").strip()
+                act_val = str(rec.get("Actor") or rec.get("actor") or "").strip()
+                fld_val = str(rec.get("Field_Name") or rec.get("field_name") or "").strip()
+                if not ts_val or not act_val or not fld_val:
+                    continue
+
+                vid_val = str(rec.get("Vehicle_ID") or rec.get("vehicle_id") or "").strip()
+                tgt_val = str(rec.get("Target_Label") or rec.get("target_label") or vid_val).strip()
+                mch_val = str(rec.get("Machine_ID") or rec.get("machine_id") or "").strip()
+                typ_val = str(rec.get("Action_Type") or rec.get("action_type") or "UPDATE").strip()
+                old_val = str(rec.get("Old_Value") or rec.get("old_value") or "").strip()
+                new_val = str(rec.get("New_Value") or rec.get("new_value") or "").strip()
+
+                dedup_key = (ts_val, act_val, vid_val, fld_val, old_val, new_val)
+                if dedup_key in existing_keys:
+                    continue
+
+                cursor.execute("""
+                    INSERT INTO audit_log (
+                        timestamp, actor, machine_id, vehicle_id, target_label,
+                        action_type, field_name, old_value, new_value
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (ts_val, act_val, mch_val, vid_val, tgt_val, typ_val, fld_val, old_val, new_val))
+
+                existing_keys.add(dedup_key)
+                inserted += 1
+
+            conn.commit()
+        return inserted
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key = ?", (key,)).fetchone()
+            return str(row["meta_value"]) if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.get_connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_meta (meta_key, meta_value) VALUES (?, ?)",
+                (key, str(value)),
+            )
+            conn.commit()
+
+    def get_audit_logs_since(self, since_ts: str = "") -> List[Dict[str, Any]]:
+        """Returns audit entries newer than since_ts (or the latest 250 entries if blank)."""
+        with self.get_connection() as conn:
+            if since_ts:
+                rows = conn.execute(
+                    "SELECT * FROM audit_log WHERE timestamp > ? ORDER BY timestamp DESC, id DESC",
+                    (since_ts,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM audit_log ORDER BY timestamp DESC, id DESC LIMIT 250"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_audit_reverted(self, audit_id: int) -> None:
+        with self.get_connection() as conn:
+            conn.execute("UPDATE audit_log SET reverted = 1 WHERE id = ?", (int(audit_id),))
+            conn.commit()
     
     # --- INVENTORY & VENDORS ---
 
@@ -956,14 +1201,24 @@ class DatabaseManager:
             return pd.read_sql_query("SELECT * FROM inventory", conn)
 
     def update_item_quantity(self, item_name: str, new_qty: int) -> None:
+        old_qty = 0
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            row = cursor.execute("SELECT quantity FROM inventory WHERE item_name = ?", (item_name,)).fetchone()
+            if row:
+                old_qty = int(row["quantity"] or 0)
             cursor.execute("UPDATE inventory SET quantity = ? WHERE item_name = ?", (new_qty, item_name))
             conn.commit()
 
+        self._emit_audit("", f"Inventory: {item_name}", "quantity", old_qty, new_qty, action_type="INVENTORY")
+
     def update_inventory_item(self, item_data: Dict[str, Any]) -> None:
+        old_summary = ""
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            row = cursor.execute("SELECT * FROM inventory WHERE id = ?", (item_data["id"],)).fetchone()
+            if row:
+                old_summary = f"{row['item_name']} (Qty: {row['quantity']}, Min: {row['min_threshold']})"
             cursor.execute("""
                 UPDATE inventory SET
                     item_name = ?, category = ?, quantity = ?,
@@ -976,11 +1231,24 @@ class DatabaseManager:
             ))
             conn.commit()
 
+        new_summary = f"{item_data['item_name']} (Qty: {item_data['quantity']}, Min: {item_data['min_threshold']})"
+        self._emit_audit(
+            "", f"Inventory: {item_data['item_name']}", "inventory_item", old_summary, new_summary, action_type="INVENTORY"
+        )
+
     def delete_inventory_item(self, item_id: int) -> None:
+        deleted_label = f"Item #{item_id}"
+        old_summary = ""
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            row = cursor.execute("SELECT item_name, quantity FROM inventory WHERE id = ?", (item_id,)).fetchone()
+            if row:
+                deleted_label = f"Inventory: {row['item_name']}"
+                old_summary = f"{row['item_name']} (Qty: {row['quantity']})"
             cursor.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
             conn.commit()
+
+        self._emit_audit("", deleted_label, "inventory_item", old_summary, "Deleted", action_type="INVENTORY")
 
     def save_service_record(self, data: Dict[str, Any]) -> None:
         """Persists maintenance event, inspection telemetry, and payment route to SQLite."""
@@ -1018,12 +1286,29 @@ class DatabaseManager:
                 int(data.get('brake_rear_pct', 0)),
                 data.get('rotor_condition', 'Good')
             ))
+            vid = str(data.get('vehicle_id', '')).strip()
+            svc_mil = int(data.get('mileage', 0) or 0)
+            row = cursor.execute(
+                "SELECT provider, unit_id, mileage FROM master_vehicles WHERE vehicle_id = ?", (vid,)
+            ).fetchone()
+            old_mil = int(row["mileage"] or 0) if row else 0
+            label = f"{row['provider']} #{row['unit_id']}".strip() if (row and row["provider"]) else vid
+
             cursor.execute("""
                 UPDATE master_vehicles 
-                SET mileage = MAX(mileage, ?) 
+                SET mileage = MAX(COALESCE(mileage, 0), ?) 
                 WHERE vehicle_id = ?
-            """, (int(data.get('mileage', 0)), data.get('vehicle_id', '')))
+            """, (svc_mil, vid))
             conn.commit()
+
+        cost_val = float(data.get('cost', 0.0) or 0.0)
+        svc_summary = (
+            f"{data.get('service_type', 'Service')} | ${cost_val:,.2f} | "
+            f"{data.get('vendor', '')} | Route: {data.get('payment_route', 'Provider')}"
+        )
+        self._emit_audit(vid, label, "service_log", "", svc_summary, action_type="SERVICE_LOG")
+        if svc_mil > old_mil:
+            self._emit_audit(vid, label, "mileage", old_mil, svc_mil, action_type="MILEAGE")
 
         self.enqueue_mutation(
             action_type="LOG_SERVICE",
@@ -1061,6 +1346,9 @@ class DatabaseManager:
                 if qty_to_deduct > 0 and cur_qty > 0:
                     new_q = max(0, cur_qty - qty_to_deduct)
                     cursor.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_q, item_id))
+                    self._emit_audit(
+                        "", f"Inventory: {item['item_name']}", "quantity", cur_qty, new_q, action_type="INVENTORY"
+                    )
 
             conn.commit()
 

@@ -259,7 +259,7 @@ class RetireUnitDialog(QDialog):
             'mileage': self.spin_final_mileage.value(),
             'retired_date': self.txt_date.text().strip(),
             'reason': self.cmb_reason.currentText().strip(),
-            'notes': self.txt_notes.text().strip(),
+            'notes': self.txt_notes.toPlainText().strip(),
             'camera_uninstalled': self.cmb_cam_uninstalled.currentText().strip(),
             'signature': sig,
             'pave_link': pave_cloud_link

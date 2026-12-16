@@ -82,6 +82,26 @@ def create_atomic_local_snapshot(
         print(f"[BACKUP WARNING] Local atomic snapshot failed: {err}")
         return None
 
+def find_vehicle_in_local_snapshots(source_db_path: Path, vehicle_id: str) -> Optional[Dict[str, Any]]:
+    """Searches newest-to-oldest local backup snapshots for a full vehicle record."""
+    if not source_db_path:
+        return None
+    backups_dir = Path(source_db_path).parent / "backups"
+    if not backups_dir.exists():
+        return None
+
+    snapshots = sorted(backups_dir.glob("fpd_backup_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for snap in snapshots:
+        try:
+            conn = sqlite3.connect(str(snap))
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM master_vehicles WHERE vehicle_id = ?", (vehicle_id,)).fetchone()
+            conn.close()
+            if row:
+                return dict(row)
+        except Exception:
+            continue
+    return None
 
 def upload_snapshot_to_drive(
     snapshot_path: Path, keep_remote: int = 10

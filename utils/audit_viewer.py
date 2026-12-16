@@ -1,14 +1,17 @@
 """
 utils/audit_viewer.py
 ---------------------
-Login Change Digest modal and full Audit Ledger with Admin-PIN-gated Revert controls.
+30-day Audit Ledger & Login Change Digest with multi-select checkboxes,
+Select All toggle, and Admin-PIN-gated full-scope batch/single Revert.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Set, Tuple
 
+import pandas as pd
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
@@ -23,10 +26,14 @@ from cloud_sync import (
     update_cloud_vehicle_field,
     update_cloud_fuel_card,
     sync_fuel_card_log_to_cloud,
+    delete_unit_from_fpd_sheet,
+    delete_service_log_from_cloud,
+    restore_unit_from_retirement,
+    sync_unit_to_fpd_sheet,
 )
 from utils.admin_auth import hash_pin, is_admin_unlocked, set_admin_unlocked
 from utils.audit_logger import get_machine_identity, record_audit_event
-from utils.backup_manager import trigger_async_backup
+from utils.backup_manager import trigger_async_backup, find_vehicle_in_local_snapshots
 from utils.platform_helper import get_default_font_family
 
 if TYPE_CHECKING:
@@ -43,7 +50,7 @@ class AuditViewerDialog(QDialog):
     """
     Displays either:
       - mode='login_digest': 100% of audit entries recorded since last_seen_audit_ts
-      - mode='full_ledger': Full searchable audit log with Admin-PIN-gated Revert
+      - mode='full_ledger': Rolling 30-day audit log with Select All & Admin Revert
     """
 
     def __init__(
@@ -59,13 +66,16 @@ class AuditViewerDialog(QDialog):
         self.since_ts = since_ts
         self.current_machine = get_machine_identity()
         self.entries: List[Dict[str, Any]] = []
+        self.visible_entries: List[Dict[str, Any]] = []
+        self.selected_ids: Set[int] = set()
+        self._rendering_table = False
 
         if self.mode == "login_digest":
             self.setWindowTitle("🛡️ Fleet Activity Digest — Changes Since Last Session")
         else:
-            self.setWindowTitle("🛡️ Fleet Audit Ledger & Admin Revert Console")
+            self.setWindowTitle("🛡️ 30-Day Fleet Audit Ledger & Admin Revert Console")
 
-        self.resize(1120, 620)
+        self.resize(1180, 650)
         self.setStyleSheet("background-color: #181825; color: #CDD6F4;")
         self.init_ui()
         self.load_entries()
@@ -87,8 +97,11 @@ class AuditViewerDialog(QDialog):
                 f"Current machine: {self.current_machine}"
             )
         else:
-            lbl_title = QLabel("🛡️ Master Fleet Attribution & Audit Ledger")
-            sub_txt = f"Every mutation is stamped with Google Account + Machine ID ({self.current_machine})."
+            lbl_title = QLabel("🛡️ 30-Day Fleet Attribution & Full Revert Console")
+            sub_txt = (
+                f"Full 30-day history stamped with Google Account + Machine ID ({self.current_machine}). "
+                f"Select individual rows or Select All to revert."
+            )
 
         lbl_title.setFont(QFont(get_default_font_family(), 15, QFont.Weight.Bold))
         lbl_title.setStyleSheet("color: #CDD6F4;")
@@ -100,7 +113,6 @@ class AuditViewerDialog(QDialog):
         hdr.addLayout(title_box)
         hdr.addStretch()
 
-        # Admin Lock / Unlock Button
         self.btn_admin = QPushButton()
         self.btn_admin.setFixedHeight(34)
         self.btn_admin.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -108,7 +120,7 @@ class AuditViewerDialog(QDialog):
         hdr.addWidget(self.btn_admin)
         layout.addLayout(hdr)
 
-        # Filter Bar
+        # Filter & Selection Bar
         filter_frame = QFrame()
         filter_frame.setStyleSheet("background-color: #1E1E2E; border-radius: 8px;")
         f_lay = QHBoxLayout(filter_frame)
@@ -116,6 +128,11 @@ class AuditViewerDialog(QDialog):
         f_lay.setSpacing(10)
 
         ctrl_style = "background-color: #313244; color: #CDD6F4; border-radius: 5px; padding: 0 8px;"
+
+        self.chk_select_all = QCheckBox("Select All")
+        self.chk_select_all.setStyleSheet("color: #A6E3A1; font-weight: bold;")
+        self.chk_select_all.stateChanged.connect(self._on_select_all_toggled)
+        f_lay.addWidget(self.chk_select_all)
 
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("🔍 Search Actor, Unit, Field, Old or New Value...")
@@ -146,25 +163,27 @@ class AuditViewerDialog(QDialog):
 
         layout.addWidget(filter_frame)
 
-        # Audit Table
+        # Audit Table (9 Columns: Select + 8 Data/Action Columns)
         self.table = QTableWidget()
-        self.table.setColumnCount(8)
+        self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels([
-            "Timestamp", "Actor (User @ Machine)", "Target", "Action",
-            "Field", "Old Value", "New Value", "Admin Revert"
+            "Select", "Timestamp", "Actor (User @ Machine)", "Target", "Action",
+            "Field", "Old Value", "New Value", "Quick Revert"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setColumnWidth(0, 140)
-        self.table.setColumnWidth(1, 210)
-        self.table.setColumnWidth(2, 130)
-        self.table.setColumnWidth(3, 95)
-        self.table.setColumnWidth(4, 115)
-        self.table.setColumnWidth(5, 135)
-        self.table.setColumnWidth(6, 155)
+        self.table.setColumnWidth(0, 58)
+        self.table.setColumnWidth(1, 138)
+        self.table.setColumnWidth(2, 205)
+        self.table.setColumnWidth(3, 125)
+        self.table.setColumnWidth(4, 95)
+        self.table.setColumnWidth(5, 110)
+        self.table.setColumnWidth(6, 135)
+        self.table.setColumnWidth(7, 155)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.setStyleSheet("""
             QTableWidget { background-color: #1E1E2E; color: #CDD6F4; gridline-color: #313244; border: none; border-radius: 8px; }
             QHeaderView::section { background-color: #11111B; color: #89B4FA; padding: 8px; font-weight: bold; border: none; }
@@ -173,10 +192,17 @@ class AuditViewerDialog(QDialog):
 
         # Bottom Action Bar
         bot = QHBoxLayout()
-        lbl_hint = QLabel("💡 Unlock Admin Mode with your PIN to revert field, fuel card, or inventory changes.")
+        lbl_hint = QLabel("💡 Unlock Admin Mode with your PIN, check rows (or Select All), and click Revert Selected.")
         lbl_hint.setStyleSheet("color: #A6ADC8; font-size: 11px;")
         bot.addWidget(lbl_hint)
         bot.addStretch()
+
+        self.btn_revert_selected = QPushButton("↩️ Revert Selected (0)")
+        self.btn_revert_selected.setFixedHeight(36)
+        self.btn_revert_selected.setEnabled(False)
+        self.btn_revert_selected.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_revert_selected.clicked.connect(self.revert_selected_entries)
+        bot.addWidget(self.btn_revert_selected)
 
         btn_close_txt = "✅ Acknowledge & Continue" if self.mode == "login_digest" else "Close"
         self.btn_close = QPushButton(btn_close_txt)
@@ -203,6 +229,22 @@ class AuditViewerDialog(QDialog):
                 "background-color: #313244; color: #F9E2AF; border: 1px solid #F9E2AF; "
                 "font-weight: bold; border-radius: 6px; padding: 0 14px;"
             )
+        self._update_batch_button_state()
+
+    def _update_batch_button_state(self) -> None:
+        admin_active = is_admin_unlocked()
+        count = len(self.selected_ids)
+        self.chk_select_all.setEnabled(admin_active)
+        self.btn_revert_selected.setText(f"↩️ Revert Selected ({count})")
+        self.btn_revert_selected.setEnabled(admin_active and count > 0)
+        if admin_active and count > 0:
+            self.btn_revert_selected.setStyleSheet(
+                "background-color: #F38BA8; color: #11111B; font-weight: bold; border-radius: 6px; padding: 0 16px;"
+            )
+        else:
+            self.btn_revert_selected.setStyleSheet(
+                "background-color: #313244; color: #6C7086; font-weight: bold; border-radius: 6px; padding: 0 16px;"
+            )
 
     def _get_stored_pin_hash(self) -> str:
         cfg_hash = str(getattr(config, "ADMIN_PIN_HASH", "") or "").strip()
@@ -213,6 +255,7 @@ class AuditViewerDialog(QDialog):
     def toggle_admin_mode(self) -> None:
         if is_admin_unlocked():
             set_admin_unlocked(False)
+            self.selected_ids.clear()
             self._refresh_admin_button_style()
             self.render_table()
             return
@@ -273,7 +316,10 @@ class AuditViewerDialog(QDialog):
         if self.mode == "login_digest":
             self.entries = self.db.get_audit_logs_since(self.since_ts)
         else:
-            self.entries = self.db.get_audit_logs_since("")
+            self.entries = self.db.get_audit_logs_since("", days=30)
+
+        valid_ids = {int(e["id"]) for e in self.entries if int(e.get("reverted") or 0) == 0 and e.get("id")}
+        self.selected_ids.intersection_update(valid_ids)
         self.render_table()
 
     def _can_revert_entry(self, entry: Dict[str, Any]) -> bool:
@@ -281,15 +327,60 @@ class AuditViewerDialog(QDialog):
             return False
         act = str(entry.get("action_type") or "").strip()
         fld = str(entry.get("field_name") or "").strip()
-        if act == "REVERT":
-            return False
-        if fld in REVERTABLE_VEHICLE_FIELDS and entry.get("vehicle_id"):
+        vid = str(entry.get("vehicle_id") or "").strip()
+
+        if fld in REVERTABLE_VEHICLE_FIELDS and vid:
             return True
-        if fld == "fuel_card_number" and entry.get("vehicle_id"):
+        if fld == "fuel_card_number" and vid:
             return True
-        if act == "INVENTORY" and fld == "quantity":
+        if act in ("ADD_UNIT", "RETIRE_UNIT", "RESTORE_UNIT") and vid:
+            return True
+        if act == "SERVICE_LOG" and vid:
+            return True
+        if act == "INVENTORY" and fld in ("quantity", "inventory_item"):
+            return True
+        if act == "SOP_UPDATE" and fld == "sop_thresholds":
+            return True
+        if act == "REVERT" and (fld in REVERTABLE_VEHICLE_FIELDS or fld in ("fuel_card_number", "quantity", "sop_thresholds")):
             return True
         return False
+
+    def _on_select_all_toggled(self, state: int) -> None:
+        if self._rendering_table or not is_admin_unlocked():
+            return
+        checked = state == Qt.CheckState.Checked.value
+        for entry in self.visible_entries:
+            eid = int(entry.get("id") or 0)
+            if eid and self._can_revert_entry(entry):
+                if checked:
+                    self.selected_ids.add(eid)
+                else:
+                    self.selected_ids.discard(eid)
+        self.render_table()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._rendering_table or item.column() != 0:
+            return
+        eid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
+        if not eid:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self.selected_ids.add(eid)
+        else:
+            self.selected_ids.discard(eid)
+        self._sync_select_all_checkbox()
+        self._update_batch_button_state()
+
+    def _sync_select_all_checkbox(self) -> None:
+        revertible_visible = [
+            int(e["id"]) for e in self.visible_entries if e.get("id") and self._can_revert_entry(e)
+        ]
+        self.chk_select_all.blockSignals(True)
+        if revertible_visible and all(eid in self.selected_ids for eid in revertible_visible):
+            self.chk_select_all.setChecked(True)
+        else:
+            self.chk_select_all.setChecked(False)
+        self.chk_select_all.blockSignals(False)
 
     def render_table(self) -> None:
         query = self.txt_search.text().strip().lower()
@@ -314,39 +405,57 @@ class AuditViewerDialog(QDialog):
                     continue
             filtered.append(e)
 
+        self.visible_entries = filtered
         self.lbl_count.setText(f"{len(filtered)} change(s)")
-        self.table.setRowCount(len(filtered))
 
+        self._rendering_table = True
+        self.table.setRowCount(len(filtered))
         admin_active = is_admin_unlocked()
 
         for row_idx, entry in enumerate(filtered):
+            eid = int(entry.get("id") or 0)
             is_other_machine = str(entry.get("machine_id") or "").strip() != self.current_machine
             is_reverted = int(entry.get("reverted") or 0) == 1
+            can_revert = self._can_revert_entry(entry)
 
-            self.table.setItem(row_idx, 0, QTableWidgetItem(str(entry.get("timestamp") or "")))
+            # Col 0: Selection Checkbox
+            chk_item = QTableWidgetItem()
+            chk_item.setData(Qt.ItemDataRole.UserRole, eid)
+            chk_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if can_revert and admin_active:
+                chk_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+                chk_item.setCheckState(Qt.CheckState.Checked if eid in self.selected_ids else Qt.CheckState.Unchecked)
+            else:
+                chk_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                chk_item.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(row_idx, 0, chk_item)
+
+            # Col 1..7: Attribution & Diff Data
+            self.table.setItem(row_idx, 1, QTableWidgetItem(str(entry.get("timestamp") or "")))
 
             actor_item = QTableWidgetItem(str(entry.get("actor") or ""))
             if is_other_machine:
                 actor_item.setForeground(QColor("#89B4FA"))
-            self.table.setItem(row_idx, 1, actor_item)
+            self.table.setItem(row_idx, 2, actor_item)
 
-            self.table.setItem(row_idx, 2, QTableWidgetItem(str(entry.get("target_label") or "")))
-            self.table.setItem(row_idx, 3, QTableWidgetItem(str(entry.get("action_type") or "")))
-            self.table.setItem(row_idx, 4, QTableWidgetItem(str(entry.get("field_name") or "")))
+            self.table.setItem(row_idx, 3, QTableWidgetItem(str(entry.get("target_label") or "")))
+            self.table.setItem(row_idx, 4, QTableWidgetItem(str(entry.get("action_type") or "")))
+            self.table.setItem(row_idx, 5, QTableWidgetItem(str(entry.get("field_name") or "")))
 
             old_item = QTableWidgetItem(str(entry.get("old_value") or "—"))
             old_item.setForeground(QColor("#F9E2AF"))
-            self.table.setItem(row_idx, 5, old_item)
+            self.table.setItem(row_idx, 6, old_item)
 
             new_item = QTableWidgetItem(str(entry.get("new_value") or "—"))
             new_item.setForeground(QColor("#A6E3A1") if not is_reverted else QColor("#6C7086"))
-            self.table.setItem(row_idx, 6, new_item)
+            self.table.setItem(row_idx, 7, new_item)
 
+            # Col 8: Quick Single-Row Revert Button
             if is_reverted:
                 lbl_rev = QTableWidgetItem("✔ Reverted")
                 lbl_rev.setForeground(QColor("#6C7086"))
-                self.table.setItem(row_idx, 7, lbl_rev)
-            elif self._can_revert_entry(entry):
+                self.table.setItem(row_idx, 8, lbl_rev)
+            elif can_revert:
                 btn_rev = QPushButton("↩️ Revert" if admin_active else "🔒 Revert")
                 btn_rev.setFixedHeight(25)
                 btn_rev.setEnabled(admin_active)
@@ -361,17 +470,18 @@ class AuditViewerDialog(QDialog):
                         "background-color: #313244; color: #6C7086; border-radius: 4px; margin: 2px 6px;"
                     )
                 btn_rev.clicked.connect(lambda _chk=False, rec=entry: self.revert_entry(rec))
-                self.table.setCellWidget(row_idx, 7, btn_rev)
+                self.table.setCellWidget(row_idx, 8, btn_rev)
             else:
-                lbl_na = QTableWidgetItem("Log Only")
+                lbl_na = QTableWidgetItem("System Note")
                 lbl_na.setForeground(QColor("#6C7086"))
-                self.table.setItem(row_idx, 7, lbl_na)
+                self.table.setItem(row_idx, 8, lbl_na)
 
-    def revert_entry(self, entry: Dict[str, Any]) -> None:
-        if not is_admin_unlocked():
-            QMessageBox.warning(self, "Admin Locked", "Unlock Admin Mode first to revert changes.")
-            return
+        self._rendering_table = False
+        self._sync_select_all_checkbox()
+        self._update_batch_button_state()
 
+    def _execute_single_revert(self, entry: Dict[str, Any]) -> Tuple[bool, str]:
+        """Performs local SQLite + Google Sheets rollback for a single audit entry."""
         vid = str(entry.get("vehicle_id") or "").strip()
         target = str(entry.get("target_label") or vid).strip()
         fld = str(entry.get("field_name") or "").strip()
@@ -379,28 +489,16 @@ class AuditViewerDialog(QDialog):
         new_val = str(entry.get("new_value") or "").strip()
         act = str(entry.get("action_type") or "").strip()
 
-        confirm = QMessageBox.question(
-            self,
-            "Confirm Admin Revert",
-            f"Revert <b>{target}</b> ({fld})?<br><br>"
-            f"• Current / Logged Value: <b>{new_val or '—'}</b><br>"
-            f"• Restore Back To: <b>{old_val or '(Blank)'}</b><br><br>"
-            f"This will update local SQLite, push to Google Sheets, and log an Admin REVERT event.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
-            return
-
-        trigger_async_backup(self.db.db_path, reason="pre_revert")
-
         cloud_ok = False
         cloud_err = ""
 
+        # 1. Vehicle Scalar Fields (Mileage, Status, Compliance, Camera, etc.)
         if fld in REVERTABLE_VEHICLE_FIELDS and vid:
             restored_val: Any = int(old_val) if (fld == "mileage" and old_val.isdigit()) else old_val
             self.db.update_vehicle_field(vid, fld, restored_val, action_type="REVERT")
             cloud_ok, cloud_err = update_cloud_vehicle_field(vid, fld, restored_val)
 
+        # 2. Fuel Card Assignments / Swaps / Deactivations
         elif fld == "fuel_card_number" and vid:
             restored_card = "" if old_val in ("", "—") else old_val.split("(")[0].strip()
             self.db.assign_or_replace_fuel_card(
@@ -421,21 +519,142 @@ class AuditViewerDialog(QDialog):
                 "notes": "Reverted via Admin Audit Console",
             })
 
-        elif act == "INVENTORY" and fld == "quantity":
+        # 3. Revert Unit Addition -> Purge Unit Locally & in MasterSheet
+        elif act == "ADD_UNIT" and vid:
+            with self.db.get_connection() as conn:
+                conn.execute("DELETE FROM master_vehicles WHERE vehicle_id = ?", (vid,))
+                conn.commit()
+            record_audit_event(self.db, vid, target, "unit_lifecycle", new_val, "Removed (Reverted ADD_UNIT)", action_type="REVERT")
+            cloud_ok, cloud_err = delete_unit_from_fpd_sheet(vid)
+
+        # 4. Revert Unit Retirement -> Restore from FPD_Retired_Sheet or Local Backup Snapshot
+        elif act == "RETIRE_UNIT" and vid:
+            ok_ret, restored_dict, ret_err = restore_unit_from_retirement(vid, new_return_date="", doc_link="")
+            if ok_ret and restored_dict:
+                self.db.save_vehicles_bulk(pd.DataFrame([restored_dict]))
+                cloud_ok = True
+            else:
+                snap_row = find_vehicle_in_local_snapshots(self.db.db_path, vid)
+                if snap_row:
+                    self.db.save_vehicles_bulk(pd.DataFrame([snap_row]))
+                    cloud_ok, _, cloud_err = sync_unit_to_fpd_sheet(snap_row)
+                else:
+                    return False, f"Unit {vid} not found in FPD_Retired_Sheet or local snapshots ({ret_err})."
+            record_audit_event(self.db, vid, target, "unit_lifecycle", "Retired", old_val or "Active", action_type="REVERT")
+
+        # 5. Revert Service Log Entry -> Delete from SQLite & FPD_Service_Log
+        elif act == "SERVICE_LOG" and vid:
+            self.db.delete_service_record_by_summary(vid, new_val)
+            record_audit_event(self.db, vid, target, "service_log", new_val, "Deleted (Reverted)", action_type="REVERT")
+            cloud_ok, cloud_err = delete_service_log_from_cloud(vid, new_val)
+
+        # 6. Revert Inventory Quantity, Item Edit, or Item Deletion
+        elif act == "INVENTORY":
             item_name = target.replace("Inventory:", "").strip()
-            restored_qty = int(old_val) if old_val.isdigit() else 0
-            self.db.update_item_quantity(item_name, restored_qty)
-            record_audit_event(
-                self.db, "", target, "quantity", new_val, restored_qty, action_type="REVERT"
-            )
-            cloud_ok = True
+            if fld == "quantity":
+                restored_qty = int(old_val) if old_val.isdigit() else 0
+                self.db.update_item_quantity(item_name, restored_qty)
+                record_audit_event(self.db, "", target, "quantity", new_val, restored_qty, action_type="REVERT")
+                cloud_ok = True
+            elif fld == "inventory_item" and old_val:
+                m = re.match(r"^(.*?)\s*\(Qty:\s*(\d+)(?:,\s*Min:\s*(\d+))?\)$", old_val)
+                if m:
+                    orig_name = m.group(1).strip()
+                    orig_qty = int(m.group(2))
+                    orig_min = int(m.group(3)) if m.group(3) else 2
+                    self.db.restore_inventory_item(orig_name, orig_qty, min_threshold=orig_min)
+                    record_audit_event(self.db, "", target, "inventory_item", new_val, old_val, action_type="REVERT")
+                    cloud_ok = True
+                else:
+                    return False, f"Could not parse prior inventory format: '{old_val}'"
+
+        # 7. Revert Vendor SOP Threshold Update
+        elif act == "SOP_UPDATE" and fld == "sop_thresholds" and old_val:
+            prov_name = target.replace("SOP:", "").strip()
+            if self.db.restore_sop_from_summary(prov_name, old_val):
+                record_audit_event(self.db, "", target, "sop_thresholds", new_val, old_val, action_type="REVERT")
+                cloud_ok = True
+            else:
+                return False, f"Provider SOP '{prov_name}' not found."
+
+        else:
+            return False, f"Unsupported revert target ({act}:{fld})."
 
         if entry.get("id"):
             self.db.mark_audit_reverted(int(entry["id"]))
+            self.selected_ids.discard(int(entry["id"]))
+
+        note = "Synced to Google Sheets." if cloud_ok else f"Local updated; cloud note: {cloud_err}"
+        return True, note
+
+    def revert_entry(self, entry: Dict[str, Any]) -> None:
+        if not is_admin_unlocked():
+            QMessageBox.warning(self, "Admin Locked", "Unlock Admin Mode first to revert changes.")
+            return
+
+        target = str(entry.get("target_label") or entry.get("vehicle_id") or "").strip()
+        fld = str(entry.get("field_name") or "").strip()
+        old_val = str(entry.get("old_value") or "").strip()
+        new_val = str(entry.get("new_value") or "").strip()
+
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Admin Revert",
+            f"Revert <b>{target}</b> ({fld})?<br><br>"
+            f"• Logged Value: <b>{new_val or '—'}</b><br>"
+            f"• Restore Back To: <b>{old_val or '(Prior State)'}</b><br><br>"
+            f"This creates a safety snapshot, updates SQLite & Google Sheets, and logs a REVERT event.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        trigger_async_backup(self.db.db_path, reason="pre_revert")
+        ok, note = self._execute_single_revert(entry)
+        self.load_entries()
+        if ok:
+            QMessageBox.information(self, "Revert Complete", f"✅ Restored {target} ({fld}).\n{note}")
+        else:
+            QMessageBox.warning(self, "Revert Warning", f"⚠️ {note}")
+
+    def revert_selected_entries(self) -> None:
+        if not is_admin_unlocked():
+            QMessageBox.warning(self, "Admin Locked", "Unlock Admin Mode first to revert changes.")
+            return
+
+        chosen = [e for e in self.entries if int(e.get("id") or 0) in self.selected_ids and self._can_revert_entry(e)]
+        if not chosen:
+            return
+
+        # Sort newest-first so chained edits on the same unit unwind in exact reverse order
+        chosen.sort(key=lambda e: (str(e.get("timestamp") or ""), int(e.get("id") or 0)), reverse=True)
+
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Batch Admin Revert",
+            f"Revert <b>{len(chosen)}</b> selected audit change(s) in reverse chronological order?<br><br>"
+            f"A pre-revert snapshot will be saved automatically before applying rollbacks to SQLite and Google Sheets.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        trigger_async_backup(self.db.db_path, reason="pre_batch_revert")
+
+        succeeded = 0
+        warnings: List[str] = []
+        for entry in chosen:
+            ok, note = self._execute_single_revert(entry)
+            if ok:
+                succeeded += 1
+            else:
+                warnings.append(f"• {entry.get('target_label')} ({entry.get('field_name')}): {note}")
 
         self.load_entries()
-        status_note = "Synced to Google Sheets." if cloud_ok else f"Local updated; cloud note: {cloud_err}"
-        QMessageBox.information(self, "Revert Complete", f"✅ Restored {target} ({fld}) to '{old_val}'.\n{status_note}")
+        summary = f"✅ Successfully reverted {succeeded} of {len(chosen)} selected change(s)."
+        if warnings:
+            summary += "\n\nNotes:\n" + "\n".join(warnings[:8])
+        QMessageBox.information(self, "Batch Revert Complete", summary)
 
     def accept(self) -> None:
         self._acknowledge_seen()

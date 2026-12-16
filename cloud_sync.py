@@ -285,6 +285,23 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
                 )
             else:
                 df[col] = ""
+                # Strip accidental multi-line browser copy-paste artifacts from single-line fields
+                single_line_cols = (
+                    "unit_id", "provider", "status", "restrictions", "location",
+                    "camera_status", "make", "model", "year", "vin", "plate", "state", "size"
+                )
+                for col in single_line_cols:
+                    if col in df.columns:
+                        df[col] = (
+                            df[col]
+                            .fillna("")
+                            .astype(str)
+                            .apply(lambda v: next((ln.strip() for ln in v.splitlines() if ln.strip()), ""))
+                        )
+                if "vin" in df.columns:
+                    df["vin"] = df["vin"].str.replace(r"[^A-Za-z0-9]", "", regex=True).str.upper()
+                if "plate" in df.columns:
+                    df["plate"] = df["plate"].str.replace(r"[^A-Za-z0-9-]", "", regex=True).str.upper()
         return True, df, ""
 
     except Exception as e:
@@ -1107,6 +1124,73 @@ def update_cloud_vehicle_field(vehicle_id: str, field_name: str, new_value: Any)
                     return True, ""
 
         return False, f"Vehicle '{vehicle_id}' not found in {FPD_SHEET_NAME}."
+    except Exception as err:
+        return False, str(err)
+
+def delete_unit_from_fpd_sheet(vehicle_id: str) -> Tuple[bool, str]:
+    """Deletes a mistakenly added unit row from MasterSheet (used when reverting ADD_UNIT)."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        ws, _ = get_or_create_fpd_sheet(service, client)
+        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
+        all_rows = ws.get_all_values()
+
+        for r_idx in range(len(all_rows), 1, -1):
+            row = all_rows[r_idx - 1]
+            if len(row) >= 2:
+                row_uid = str(row[0]).strip()
+                row_prov = str(row[1]).strip()
+                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
+                    ws.delete_rows(r_idx)
+                    return True, ""
+
+        return False, f"Vehicle '{vehicle_id}' not found in {FPD_SHEET_NAME}."
+    except Exception as err:
+        return False, str(err)
+
+
+def delete_service_log_from_cloud(vehicle_id: str, svc_summary: str) -> Tuple[bool, str]:
+    """Deletes the matching row from FPD_Service_Log in Drive (used when reverting SERVICE_LOG)."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    parts = [p.strip() for p in svc_summary.split("|")]
+    svc_type = parts[0] if len(parts) >= 1 else ""
+    vendor_val = parts[2] if len(parts) >= 3 else ""
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        query = (
+            f"name = 'FPD_Service_Log' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+        if not files:
+            return False, "FPD_Service_Log not found in Drive."
+
+        ws = client.open_by_key(files[0]['id']).sheet1
+        all_rows = ws.get_all_values()
+        for r_idx in range(len(all_rows), 1, -1):
+            row = all_rows[r_idx - 1]
+            if len(row) >= 6:
+                r_vid = str(row[0]).strip()
+                r_type = str(row[3]).strip()
+                r_vend = str(row[5]).strip()
+                if r_vid == vehicle_id and r_type == svc_type and (not vendor_val or r_vend == vendor_val):
+                    ws.delete_rows(r_idx)
+                    return True, ""
+
+        return False, f"Matching service row for '{vehicle_id}' not found in FPD_Service_Log."
     except Exception as err:
         return False, str(err)
 

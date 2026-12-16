@@ -9,7 +9,7 @@ import sqlite3
 import pandas as pd
 
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
 from config import DB_PATH
 
@@ -1163,8 +1163,8 @@ class DatabaseManager:
             )
             conn.commit()
 
-    def get_audit_logs_since(self, since_ts: str = "") -> List[Dict[str, Any]]:
-        """Returns audit entries newer than since_ts (or the latest 250 entries if blank)."""
+    def get_audit_logs_since(self, since_ts: str = "", days: int = 30) -> List[Dict[str, Any]]:
+        """Returns unseen audit entries since since_ts, or the full rolling 30-day audit trail."""
         with self.get_connection() as conn:
             if since_ts:
                 rows = conn.execute(
@@ -1172,8 +1172,10 @@ class DatabaseManager:
                     (since_ts,),
                 ).fetchall()
             else:
+                cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
                 rows = conn.execute(
-                    "SELECT * FROM audit_log ORDER BY timestamp DESC, id DESC LIMIT 250"
+                    "SELECT * FROM audit_log WHERE timestamp >= ? ORDER BY timestamp DESC, id DESC",
+                    (cutoff,),
                 ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1181,6 +1183,87 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.execute("UPDATE audit_log SET reverted = 1 WHERE id = ?", (int(audit_id),))
             conn.commit()
+
+    def delete_service_record_by_summary(self, vehicle_id: str, svc_summary: str) -> bool:
+        """Removes the matching service_logs entry created by an audited SERVICE_LOG event."""
+        parts = [p.strip() for p in svc_summary.split("|")]
+        svc_type = parts[0] if len(parts) >= 1 else ""
+        cost_val = 0.0
+        if len(parts) >= 2:
+            raw_cost = parts[1].replace("$", "").replace(",", "").strip()
+            try:
+                cost_val = float(raw_cost)
+            except ValueError:
+                cost_val = 0.0
+        vendor_val = parts[2] if len(parts) >= 3 else ""
+
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute("""
+                SELECT id FROM service_logs
+                WHERE vehicle_id = ? AND service_type = ? AND vendor = ? AND ABS(COALESCE(cost, 0) - ?) < 0.02
+                ORDER BY id DESC LIMIT 1
+            """, (vehicle_id, svc_type, vendor_val, cost_val)).fetchone()
+            if not row:
+                row = cursor.execute("""
+                    SELECT id FROM service_logs
+                    WHERE vehicle_id = ? AND service_type = ?
+                    ORDER BY id DESC LIMIT 1
+                """, (vehicle_id, svc_type)).fetchone()
+            if not row:
+                return False
+            cursor.execute("DELETE FROM service_logs WHERE id = ?", (int(row["id"]),))
+            conn.commit()
+            return True
+
+    def restore_inventory_item(
+        self,
+        item_name: str,
+        quantity: int,
+        min_threshold: int = 2,
+        category: str = "General",
+        reorder_link: str = "",
+        notes: str = "",
+    ) -> None:
+        """Re-inserts or restores an inventory row during an Admin Revert."""
+        with self.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_name) DO UPDATE SET
+                    quantity = excluded.quantity,
+                    min_threshold = excluded.min_threshold
+            """, (item_name.strip(), category, int(quantity), int(min_threshold), reorder_link, notes))
+            conn.commit()
+
+    def restore_sop_from_summary(self, provider_name: str, old_summary: str) -> bool:
+        """Parses 'Oil:X | Tire:Y | Brake:Z' and restores vendor SOP thresholds without re-queuing SOP_UPDATE."""
+        metrics = {}
+        for token in old_summary.split("|"):
+            if ":" in token:
+                k, v = token.split(":", 1)
+                digits = "".join(ch for ch in v if ch.isdigit())
+                if digits:
+                    metrics[k.strip().lower()] = int(digits)
+        if not metrics:
+            return False
+
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE lookup_provider_sops
+                SET oil_pm_interval = COALESCE(?, oil_pm_interval),
+                    tire_reimburse_miles = COALESCE(?, tire_reimburse_miles),
+                    brake_check_interval = COALESCE(?, brake_check_interval)
+                WHERE LOWER(provider_name) = LOWER(?)
+            """, (
+                metrics.get("oil"),
+                metrics.get("tire"),
+                metrics.get("brake"),
+                provider_name.strip(),
+            ))
+            conn.commit()
+            return cursor.rowcount > 0
     
     # --- INVENTORY & VENDORS ---
 

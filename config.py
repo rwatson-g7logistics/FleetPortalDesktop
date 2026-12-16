@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 # --- APPLICATION METADATA ---
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "rwatson-g7logistics/FleetPortalDesktop"
 GITHUB_LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

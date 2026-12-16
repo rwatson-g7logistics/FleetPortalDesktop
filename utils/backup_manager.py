@@ -1,8 +1,9 @@
 """
 utils/backup_manager.py
 -----------------------
-Atomic SQLite snapshot generator, Google Drive rolling backup uploader
-(Backups/<Machine>/), and Admin-PIN-gated Cross-Machine Snapshot Inspector.
+Daily staging SQLite snapshots (updated in-place across same-day launches),
+approval promotion to locked daily archives with 30-day rolling retention,
+and Admin-PIN-gated Cross-Machine Snapshot Inspector.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -38,19 +39,55 @@ if TYPE_CHECKING:
     from db_manager import DatabaseManager
 
 _ACTIVE_BACKUP_WORKERS: List[QThread] = []
+DEFAULT_RETENTION_DAYS = 30
+_DAILY_STAGING_REASONS = {"startup", "sync", "daily"}
 
 
 def sanitize_machine_folder_name(raw_machine_id: str) -> str:
-    """Strips quotes and unsafe characters so Drive API queries never fail on apostrophes."""
+    """Strips quotes and unsafe characters so Drive API queries do not fail on apostrophes."""
     cleaned = raw_machine_id.replace("'", "").replace("\u2019", "").replace('"', "")
     cleaned = re.sub(r"[^A-Za-z0-9@._-]+", "_", cleaned).strip("_")
     return cleaned or "Unknown-Workstation"
 
 
+def _prune_stale_local_snapshots(backups_dir: Path, retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+    """Removes local snapshot .db files older than retention_days."""
+    cutoff_ts = (datetime.now() - timedelta(days=retention_days)).timestamp()
+    for path in backups_dir.glob("fpd_*.db"):
+        try:
+            if path.stat().st_mtime < cutoff_ts:
+                path.unlink()
+        except Exception:
+            pass
+
+
+def _auto_promote_prior_day_staging(backups_dir: Path, safe_machine: str, today_str: str) -> None:
+    """Promotes any unapproved staging snapshot from an earlier calendar date into an approved daily archive."""
+    prefix = f"fpd_staging_{safe_machine}_"
+    for path in backups_dir.glob(f"{prefix}*.db"):
+        date_part = path.stem[len(prefix):]
+        if date_part and date_part != today_str:
+            approved_target = backups_dir / f"fpd_approved_{safe_machine}_{date_part}.db"
+            try:
+                if not approved_target.exists():
+                    os.replace(str(path), str(approved_target))
+                else:
+                    path.unlink()
+            except Exception as err:
+                print(f"[BACKUP WARNING] Prior-day staging promotion skipped for {path.name}: {err}")
+
+
 def create_atomic_local_snapshot(
-    source_db_path: Path, reason: str = "sync", keep_local: int = 10
+    source_db_path: Path,
+    reason: str = "startup",
+    retention_days: int = DEFAULT_RETENTION_DAYS,
 ) -> Optional[Path]:
-    """Creates a hot-safe SQLite backup file in <data_dir>/backups and prunes old copies."""
+    """
+    Creates an atomic SQLite backup in <data_dir>/backups:
+      - Daily reasons ('startup', 'sync', 'daily') update today's single staging file in-place.
+      - 'approved' writes/updates today's locked daily archive (fpd_approved_<Machine>_YYYY-MM-DD.db).
+      - Safety reasons ('pre_revert', 'pre_restore', 'manual') write timestamped checkpoints.
+    """
     if not source_db_path or not Path(source_db_path).exists():
         return None
 
@@ -58,39 +95,52 @@ def create_atomic_local_snapshot(
     backups_dir.mkdir(parents=True, exist_ok=True)
 
     safe_machine = sanitize_machine_folder_name(get_machine_identity())
-    safe_reason = re.sub(r"[^A-Za-z0-9_-]+", "_", reason).strip("_") or "sync"
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest_path = backups_dir / f"fpd_backup_{safe_machine}_{ts}_{safe_reason}.db"
+    safe_reason = re.sub(r"[^A-Za-z0-9_-]+", "_", reason).strip("_").lower() or "startup"
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+
+    _auto_promote_prior_day_staging(backups_dir, safe_machine, today_str)
+
+    if safe_reason in _DAILY_STAGING_REASONS:
+        dest_path = backups_dir / f"fpd_staging_{safe_machine}_{today_str}.db"
+    elif safe_reason == "approved":
+        dest_path = backups_dir / f"fpd_approved_{safe_machine}_{today_str}.db"
+    else:
+        ts = now.strftime("%Y%m%d_%H%M%S")
+        dest_path = backups_dir / f"fpd_safety_{safe_machine}_{ts}_{safe_reason}.db"
+
+    tmp_path = backups_dir / f".tmp_{dest_path.name}_{os.getpid()}.db"
 
     try:
         src_conn = sqlite3.connect(str(source_db_path))
-        dst_conn = sqlite3.connect(str(dest_path))
+        dst_conn = sqlite3.connect(str(tmp_path))
         with dst_conn:
             src_conn.backup(dst_conn)
         dst_conn.close()
         src_conn.close()
 
-        existing = sorted(backups_dir.glob("fpd_backup_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in existing[keep_local:]:
-            try:
-                stale.unlink()
-            except Exception:
-                pass
-
+        os.replace(str(tmp_path), str(dest_path))
+        _prune_stale_local_snapshots(backups_dir, retention_days=retention_days)
         return dest_path
     except Exception as err:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
         print(f"[BACKUP WARNING] Local atomic snapshot failed: {err}")
         return None
 
+
 def find_vehicle_in_local_snapshots(source_db_path: Path, vehicle_id: str) -> Optional[Dict[str, Any]]:
-    """Searches newest-to-oldest local backup snapshots for a full vehicle record."""
+    """Searches newest-to-oldest local snapshots (staging, approved, safety) for a full vehicle record."""
     if not source_db_path:
         return None
     backups_dir = Path(source_db_path).parent / "backups"
     if not backups_dir.exists():
         return None
 
-    snapshots = sorted(backups_dir.glob("fpd_backup_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    snapshots = sorted(backups_dir.glob("fpd_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
     for snap in snapshots:
         try:
             conn = sqlite3.connect(str(snap))
@@ -103,12 +153,13 @@ def find_vehicle_in_local_snapshots(source_db_path: Path, vehicle_id: str) -> Op
             continue
     return None
 
+
 def upload_snapshot_to_drive(
-    snapshot_path: Path, keep_remote: int = 10
+    snapshot_path: Path, retention_days: int = DEFAULT_RETENTION_DAYS
 ) -> Tuple[bool, str]:
     """
-    Uploads a local .db snapshot into FPD_ROOT_FOLDER_ID / Backups / <Machine>/
-    and prunes snapshots older than keep_remote for that machine.
+    Upserts a local .db snapshot into FPD_ROOT_FOLDER_ID / Backups / <Machine>/
+    (updating same-day staging/approved files in-place) and purges files older than retention_days.
     """
     if not snapshot_path or not Path(snapshot_path).exists():
         return False, "Snapshot file missing."
@@ -127,39 +178,72 @@ def upload_snapshot_to_drive(
         machine_folder_id = ensure_subfolder(service, machine_folder_name, backups_root_id)
 
         media = MediaFileUpload(str(snapshot_path), mimetype="application/x-sqlite3", resumable=True)
-        meta = {"name": snapshot_path.name, "parents": [machine_folder_id]}
-        service.files().create(body=meta, media_body=media, fields="id").execute()
 
-        q = (
+        # Upsert by filename so daily staging/approved snapshots update in-place without Drive clutter
+        q_existing = (
+            f"'{machine_folder_id}' in parents and "
+            f"name = '{snapshot_path.name}' and "
+            f"trashed = false"
+        )
+        existing_res = service.files().list(q=q_existing, spaces="drive", fields="files(id)").execute()
+        existing_files = existing_res.get("files", [])
+
+        if existing_files:
+            service.files().update(fileId=existing_files[0]["id"], media_body=media, fields="id").execute()
+            action_verb = "Updated"
+        else:
+            meta = {"name": snapshot_path.name, "parents": [machine_folder_id]}
+            service.files().create(body=meta, media_body=media, fields="id").execute()
+            action_verb = "Uploaded"
+
+        # Age-based purge: delete snapshots older than retention_days (default 30 days)
+        cutoff_utc = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        q_all = (
             f"'{machine_folder_id}' in parents and "
             f"mimeType != 'application/vnd.google-apps.folder' and "
             f"trashed = false"
         )
         res = service.files().list(
-            q=q, spaces="drive", fields="files(id, name, createdTime)", orderBy="createdTime desc"
+            q=q_all,
+            spaces="drive",
+            fields="files(id, name, createdTime, modifiedTime)",
+            orderBy="modifiedTime desc",
         ).execute()
-        files = res.get("files", [])
-        for old_file in files[keep_remote:]:
+
+        for f in res.get("files", []):
+            raw_ts = str(f.get("modifiedTime") or f.get("createdTime") or "").strip()
+            if not raw_ts:
+                continue
             try:
-                service.files().delete(fileId=old_file["id"]).execute()
+                dt_file = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt_file < cutoff_utc:
+                    service.files().delete(fileId=f["id"]).execute()
             except Exception:
                 pass
 
-        return True, f"Uploaded {snapshot_path.name} to Backups/{machine_folder_name}"
+        return True, f"{action_verb} {snapshot_path.name} in Backups/{machine_folder_name} (30-day retention)"
     except Exception as err:
         return False, str(err)
 
 
 def run_sync_backup_now(source_db_path: Path, reason: str = "startup") -> Tuple[bool, str]:
-    """Synchronous snapshot + Drive upload helper (safe to call inside existing QThreads)."""
-    snap = create_atomic_local_snapshot(source_db_path, reason=reason)
+    """Synchronous snapshot + Drive upsert helper (safe to call inside existing QThreads)."""
+    snap = create_atomic_local_snapshot(source_db_path, reason=reason, retention_days=DEFAULT_RETENTION_DAYS)
     if not snap:
         return False, "Failed to create local SQLite snapshot."
-    return upload_snapshot_to_drive(snap)
+    return upload_snapshot_to_drive(snap, retention_days=DEFAULT_RETENTION_DAYS)
+
+
+def promote_staging_snapshot_now(source_db_path: Path) -> Tuple[bool, str]:
+    """
+    Promotes today's daily state into a locked daily archive (fpd_approved_<Machine>_YYYY-MM-DD.db)
+    locally and on Google Drive for 30-day retention.
+    """
+    return run_sync_backup_now(source_db_path, reason="approved")
 
 
 class BackgroundBackupWorker(QThread):
-    """Creates an atomic SQLite snapshot and uploads it to Google Drive in the background."""
+    """Creates an atomic SQLite snapshot and upserts it to Google Drive in the background."""
     finished_backup = Signal(bool, str)
 
     def __init__(self, source_db_path: Path, reason: str = "manual"):
@@ -180,6 +264,11 @@ def trigger_async_backup(source_db_path: Path, reason: str = "pre_revert") -> No
         lambda w=worker: _ACTIVE_BACKUP_WORKERS.remove(w) if w in _ACTIVE_BACKUP_WORKERS else None
     )
     worker.start()
+
+
+def trigger_async_approval_promotion(source_db_path: Path) -> None:
+    """Promotes today's daily staging snapshot to an approved 30-day archive in the background."""
+    trigger_async_backup(source_db_path, reason="approved")
 
 
 class _RemoteCatalogWorker(QThread):
@@ -217,8 +306,8 @@ class _RemoteCatalogWorker(QThread):
                 files_res = service.files().list(
                     q=q_files,
                     spaces="drive",
-                    fields="files(id, name, size, createdTime)",
-                    orderBy="createdTime desc",
+                    fields="files(id, name, size, createdTime, modifiedTime)",
+                    orderBy="modifiedTime desc",
                 ).execute()
                 catalog[m_name] = files_res.get("files", [])
 
@@ -291,20 +380,30 @@ class BackupInspectorDialog(QDialog):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
 
-        lbl_title = QLabel("🗄️ Remote Cloud Backups & Cross-Machine Snapshot Inspector")
+        lbl_title = QLabel("🗄️ Remote Cloud Backups & 30-Day Cross-Machine Inspector")
         lbl_title.setFont(QFont(get_default_font_family(), 15, QFont.Weight.Bold))
         lbl_title.setStyleSheet("color: #CDD6F4;")
         title_col.addWidget(lbl_title)
 
         lbl_sub = QLabel(
-            "Inspect historical SQLite snapshots uploaded by any workstation to Google Drive (Backups/<Machine>/)."
+            "Daily staging snapshots update in-place; approved snapshots lock for 30 days under Backups/<Machine>/."
         )
         lbl_sub.setStyleSheet("color: #A6ADC8; font-size: 11px;")
         title_col.addWidget(lbl_sub)
         hdr.addLayout(title_col)
         hdr.addStretch()
 
-        self.btn_backup_now = QPushButton("☁️ Backup This Machine Now")
+        self.btn_approve_now = QPushButton("✅ Approve Daily Archive")
+        self.btn_approve_now.setFixedHeight(34)
+        self.btn_approve_now.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_approve_now.setStyleSheet(
+            "background-color: #313244; color: #A6E3A1; border: 1px solid #A6E3A1; "
+            "font-weight: bold; border-radius: 6px; padding: 0 14px;"
+        )
+        self.btn_approve_now.clicked.connect(self.approve_daily_now)
+        hdr.addWidget(self.btn_approve_now)
+
+        self.btn_backup_now = QPushButton("☁️ Safety Checkpoint")
         self.btn_backup_now.setFixedHeight(34)
         self.btn_backup_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_backup_now.setStyleSheet(
@@ -475,18 +574,35 @@ class BackupInspectorDialog(QDialog):
         else:
             QMessageBox.warning(self, "Access Denied", "❌ Incorrect Admin PIN.")
 
+    def approve_daily_now(self) -> None:
+        self.btn_approve_now.setEnabled(False)
+        self.btn_approve_now.setText("⏳ Promoting Daily Archive...")
+        self._bak_worker = BackgroundBackupWorker(self.db.db_path, reason="approved")
+        self._bak_worker.finished_backup.connect(self._on_approve_done)
+        self._bak_worker.start()
+
+    def _on_approve_done(self, ok: bool, msg: str) -> None:
+        self.btn_approve_now.setEnabled(True)
+        self.btn_approve_now.setText("✅ Approve Daily Archive")
+        if ok:
+            QMessageBox.information(self, "Daily Archive Approved", f"✅ {msg}")
+            if is_admin_unlocked():
+                self.load_remote_catalog()
+        else:
+            QMessageBox.warning(self, "Approval Warning", f"⚠️ {msg}")
+
     def backup_now(self) -> None:
         self.btn_backup_now.setEnabled(False)
-        self.btn_backup_now.setText("⏳ Uploading Snapshot...")
+        self.btn_backup_now.setText("⏳ Uploading Checkpoint...")
         self._bak_worker = BackgroundBackupWorker(self.db.db_path, reason="manual")
         self._bak_worker.finished_backup.connect(self._on_backup_now_done)
         self._bak_worker.start()
 
     def _on_backup_now_done(self, ok: bool, msg: str) -> None:
         self.btn_backup_now.setEnabled(True)
-        self.btn_backup_now.setText("☁️ Backup This Machine Now")
+        self.btn_backup_now.setText("☁️ Safety Checkpoint")
         if ok:
-            QMessageBox.information(self, "Backup Complete", f"✅ {msg}")
+            QMessageBox.information(self, "Checkpoint Complete", f"✅ {msg}")
             if is_admin_unlocked():
                 self.load_remote_catalog()
         else:
@@ -520,16 +636,23 @@ class BackupInspectorDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #A6E3A1; font-size: 12px; font-weight: bold;")
         else:
             self.cmb_snapshot.clear()
-            self.lbl_status.setText("No remote snapshots uploaded yet. Click 'Backup This Machine Now' to seed.")
+            self.lbl_status.setText("No remote snapshots uploaded yet. Click 'Approve Daily Archive' to seed.")
             self.lbl_status.setStyleSheet("color: #F9E2AF; font-size: 12px; font-weight: bold;")
 
     def _on_machine_changed(self, machine_name: str) -> None:
         self.cmb_snapshot.clear()
         files = self.catalog.get(machine_name, [])
         for f in files:
+            name = f["name"]
+            if name.startswith("fpd_approved_"):
+                tag = "[APPROVED 30d]"
+            elif name.startswith("fpd_staging_"):
+                tag = "[DAILY STAGING]"
+            else:
+                tag = "[CHECKPOINT]"
             kb = int(int(f.get("size", 0) or 0) / 1024)
-            created = str(f.get("createdTime", "")).replace("T", " ")[:16]
-            label = f"{f['name']}  ({kb} KB | {created} UTC)"
+            updated = str(f.get("modifiedTime") or f.get("createdTime") or "").replace("T", " ")[:16]
+            label = f"{tag} {name}  ({kb} KB | {updated} UTC)"
             self.cmb_snapshot.addItem(label, f)
 
     def download_and_inspect(self) -> None:
@@ -615,7 +738,7 @@ class BackupInspectorDialog(QDialog):
             self,
             "Confirm Local Cache Rollback",
             f"Overwrite this machine's local SQLite cache with:\n<b>{Path(self.active_snapshot_path).name}</b>?\n\n"
-            f"A safety snapshot of your current local cache will be created first.",
+            f"A safety checkpoint of your current local cache will be created first.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:

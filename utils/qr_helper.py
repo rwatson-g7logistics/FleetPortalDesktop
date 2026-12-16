@@ -2,20 +2,23 @@
 FleetPortalDesktop/utils/qr_helper.py
 -------------------------------------
 Unified QR Code Engine and Dialog for G7 Fleet Portal Desktop.
-Contains VIN sanitization, HTML-to-PDF grid generation (4-across, 1.4" x 1.4" labels),
-Google Drive cloud sync, and the unified interactive QR Generator modal.
+Uses direct QPainter vector rendering on US Letter (4 columns x 6 rows,
+24 badges per page, 1.75" x 1.60" each) for consistent macOS/Windows scaling,
+Google Drive cloud sync, and the interactive QR Generator modal.
 """
 
-import re
-import tempfile
+from __future__ import annotations
+
 import os
+import re
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+
 import qrcode
 from qrcode.constants import ERROR_CORRECT_M
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QTextDocument
+from PySide6.QtCore import Qt, QMarginsF, QRectF
+from PySide6.QtGui import QColor, QFont, QPageLayout, QPageSize, QPainter, QPen
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
@@ -25,8 +28,21 @@ from PySide6.QtWidgets import (
 
 from cloud_sync import upload_file_to_drive_sync
 from config import SUBFOLDER_QR_CODES
-from db_manager import DatabaseManager
 from utils.platform_helper import get_default_font_family, get_app_data_directory
+
+if TYPE_CHECKING:
+    from db_manager import DatabaseManager
+
+
+# --- GRID LAYOUT CONSTANTS (US LETTER, 24 LABELS/PAGE) ---
+QR_COLS = 4
+QR_ROWS = 6
+PAGE_MARGIN_IN = 0.35
+BADGE_WIDTH_IN = 1.75
+BADGE_HEIGHT_IN = 1.60
+GAP_X_IN = 0.14
+GAP_Y_IN = 0.12
+QR_SIZE_IN = 1.00
 
 
 # =====================================================================
@@ -36,177 +52,188 @@ from utils.platform_helper import get_default_font_family, get_app_data_director
 def clean_vin(raw_vin: str) -> str:
     """
     Strips whitespace, control characters, newlines, and non-standard
-    symbols to ensure zero ghost characters in the QR payload.
+    symbols to avoid ghost characters in the QR payload.
     """
     if not raw_vin:
         return ""
     return re.sub(r'[^A-HJ-NPR-Z0-9]', '', str(raw_vin).upper())
 
 
-def export_grid_to_pdf(items: List[Dict[str, str]], default_filename: str, parent_widget: Optional[QWidget] = None) -> str:
+def _draw_qr_badge(
+    painter: QPainter,
+    x: float,
+    y: float,
+    badge_w: float,
+    badge_h: float,
+    dpi: float,
+    display_uid: str,
+    vin: str,
+    header_font: QFont,
+    vin_font: QFont,
+) -> None:
+    """Draws a single vector-crisp QR sticker badge onto the active QPainter."""
+    badge_rect = QRectF(x, y, badge_w, badge_h)
+    pad_x = 0.08 * dpi
+    corner_r = 0.08 * dpi
+
+    # Rounded badge border (cut guide)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(QColor("#FFFFFF"))
+    painter.setPen(QPen(QColor("#45475A"), max(1.0, 0.012 * dpi)))
+    painter.drawRoundedRect(badge_rect, corner_r, corner_r)
+
+    # Top Unit ID Header
+    label_text = display_uid if display_uid.upper().startswith("UNIT") else f"UNIT {display_uid}"
+    painter.setFont(header_font)
+    painter.setPen(QColor("#11111B"))
+    title_rect = QRectF(x + pad_x, y + 0.06 * dpi, badge_w - 2 * pad_x, 0.21 * dpi)
+    painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, label_text)
+
+    # Vector QR Code Matrix (integer-snapped cells prevent anti-aliasing hairline gaps)
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=ERROR_CORRECT_M,
+        box_size=1,
+        border=2,
+    )
+    qr.add_data(vin)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    count = len(matrix)
+
+    qr_box = min(QR_SIZE_IN * dpi, badge_w - 2 * pad_x, badge_h * 0.65)
+    cell_px = max(1, int(qr_box // count))
+    actual_qr_px = cell_px * count
+    qr_x = int(x + (badge_w - actual_qr_px) / 2.0)
+    qr_y = int(y + 0.29 * dpi + (qr_box - actual_qr_px) / 2.0)
+
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    black = QColor("#000000")
+    for r_idx, row in enumerate(matrix):
+        py = qr_y + r_idx * cell_px
+        for c_idx, is_dark in enumerate(row):
+            if is_dark:
+                painter.fillRect(qr_x + c_idx * cell_px, py, cell_px, cell_px, black)
+
+    # Bottom VIN String
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setFont(vin_font)
+    painter.setPen(QColor("#313244"))
+    vin_rect = QRectF(x + pad_x, y + badge_h - 0.27 * dpi, badge_w - 2 * pad_x, 0.19 * dpi)
+    painter.drawText(vin_rect, Qt.AlignmentFlag.AlignCenter, vin)
+
+
+def export_grid_to_pdf(
+    items: List[Dict[str, str]],
+    default_filename: str,
+    parent_widget: Optional[QWidget] = None,
+    upload_to_drive: bool = True,
+) -> str:
     """
-    Renders items into an HTML 4-across grid formatted for 1.4" x 1.4" sticker badges,
-    compiles to PDF via QPrinter, preserves the local file in FPD / QR Codes,
-    and uploads to the isolated FPD / QR Codes Google Drive folder.
+    Renders items into a 4x6 vector PDF grid (24 badges per US Letter page),
+    saves locally under FPD / QR Codes, and optionally uploads to Google Drive.
     """
+    valid_items: List[Tuple[str, str]] = []
+    for item in items:
+        raw_uid = str(item.get('vehicle_id', '') or item.get('unit_id', '')).strip()
+        display_uid = raw_uid.split('_')[-1] or "UNIT"
+        vin = clean_vin(item.get('vin', ''))
+        if vin:
+            valid_items.append((display_uid, vin))
+
+    if not valid_items:
+        if parent_widget:
+            QMessageBox.warning(parent_widget, "QR Generation", "No valid VINs found to render.")
+        return ""
+
     # 1. Resolve Local Output Directory & Filepath
     qr_dir = get_app_data_directory() / SUBFOLDER_QR_CODES
     os.makedirs(qr_dir, exist_ok=True)
     pdf_path = str(qr_dir / default_filename)
 
-    # 2. Base HTML & CSS Setup (4 Columns, 1.4" x 1.4" Envelope, 24 Labels Per Page)
-    html = """
-    <html>
-    <head>
-        <style>
-            @page {
-                size: letter;
-                margin: 0.35in;
-            }
-            body {
-                font-family: Arial, Helvetica, sans-serif;
-                margin: 0;
-                padding: 0;
-                background-color: #ffffff;
-            }
-            table {
-                width: 100%;
-                border-collapse: separate;
-                border-spacing: 6px;
-            }
-            tr {
-                page-break-inside: avoid;
-            }
-            td {
-                width: 25%;
-                vertical-align: top;
-                text-align: center;
-                padding: 2px;
-            }
-            .badge {
-                border: 1px solid #45475A;
-                border-radius: 6px;
-                padding: 6px 4px;
-                background-color: #ffffff;
-                text-align: center;
-            }
-            .vid {
-                font-size: 9pt;
-                font-weight: bold;
-                color: #11111B;
-                margin-bottom: 3px;
-            }
-            img {
-                width: 95px;
-                height: 95px;
-                display: block;
-                margin: 0 auto;
-            }
-            .vin {
-                font-size: 6pt;
-                font-family: "Courier New", Courier, monospace;
-                font-weight: bold;
-                color: #313244;
-                margin-top: 3px;
-            }
-        </style>
-    </head>
-    <body>
-        <table>
-    """
-
-    temp_images_to_cleanup = []
-    col_count = 0
-    html += "<tr>"
-
-    # 3. Build Label Grid
-    for item in items:
-        raw_uid = str(item.get('vehicle_id', '') or item.get('unit_id', '')).strip()
-        display_uid = raw_uid.split('_')[-1]
-        raw_vin = item.get('vin', '')
-        vin = clean_vin(raw_vin)
-
-        if not vin:
-            continue
-
-        # Generate Scannable QR Matrix
-        qr = qrcode.QRCode(
-            version=1,
-            error_correction=ERROR_CORRECT_M,
-            box_size=6,
-            border=1
-        )
-        qr.add_data(vin)
-        qr.make(fit=True)
-        img_qr = qr.make_image(fill_color="black", back_color="white")
-
-        fd, tmp_png = tempfile.mkstemp(suffix='.png')
-        os.close(fd)
-        with open(tmp_png, "wb") as f_out:
-            img_qr.save(f_out)
-        temp_images_to_cleanup.append(tmp_png)
-
-        # 1.4" x 1.4" Label Badge Layout
-        html += f"""
-            <td>
-                <div class="badge">
-                    <div class="vid">UNIT {display_uid}</div>
-                    <img src="{tmp_png}" />
-                    <div class="vin">{vin}</div>
-                </div>
-            </td>
-        """
-
-        col_count += 1
-        if col_count % 4 == 0:
-            html += "</tr><tr>"
-
-    # Fill remaining columns in the final row to preserve table geometry
-    if col_count % 4 != 0:
-        while col_count % 4 != 0:
-            html += "<td></td>"
-            col_count += 1
-
-    html += "</tr></table></body></html>"
-
-    # 4. Compile HTML Document to Native PDF
+    # 2. Configure Printer with Explicit US Letter Layout & Margins
     printer = QPrinter(QPrinter.PrinterMode.HighResolution)
     printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
     printer.setOutputFileName(pdf_path)
+    page_layout = QPageLayout(
+        QPageSize(QPageSize.PageSizeId.Letter),
+        QPageLayout.Orientation.Portrait,
+        QMarginsF(PAGE_MARGIN_IN, PAGE_MARGIN_IN, PAGE_MARGIN_IN, PAGE_MARGIN_IN),
+        QPageLayout.Unit.Inch,
+    )
+    printer.setPageLayout(page_layout)
 
-    doc = QTextDocument()
-    doc.setHtml(html)
-    doc.print_(printer)
+    painter = QPainter()
+    if not painter.begin(printer):
+        if parent_widget:
+            QMessageBox.warning(parent_widget, "PDF Error", f"Could not write QR PDF to:\n{pdf_path}")
+        return ""
 
-    # 5. Clean Up Temporary PNG Images
-    for p in temp_images_to_cleanup:
-        try:
-            Path(p).unlink(missing_ok=True)
-        except OSError:
-            pass
+    dpi = float(printer.resolution())
+    paint_rect = printer.pageLayout().paintRectPixels(printer.resolution())
+    printable_w = float(paint_rect.width())
+    printable_h = float(paint_rect.height())
 
-    # 6. Upload Compiled PDF to Google Drive
+    gap_x = GAP_X_IN * dpi
+    gap_y = GAP_Y_IN * dpi
+    badge_w = min(BADGE_WIDTH_IN * dpi, (printable_w - (QR_COLS - 1) * gap_x) / QR_COLS)
+    badge_h = min(BADGE_HEIGHT_IN * dpi, (printable_h - (QR_ROWS - 1) * gap_y) / QR_ROWS)
+
+    grid_w = QR_COLS * badge_w + (QR_COLS - 1) * gap_x
+    grid_h = QR_ROWS * badge_h + (QR_ROWS - 1) * gap_y
+    offset_x = max(0.0, (printable_w - grid_w) / 2.0)
+    offset_y = max(0.0, (printable_h - grid_h) / 2.0)
+
+    header_font = QFont(get_default_font_family())
+    header_font.setPointSizeF(8.5)
+    header_font.setBold(True)
+
+    vin_font = QFont("Courier New")
+    vin_font.setStyleHint(QFont.StyleHint.TypeWriter)
+    vin_font.setPointSizeF(6.5)
+    vin_font.setBold(True)
+
+    per_page = QR_COLS * QR_ROWS
+
+    # 3. Render Paginated 4x6 Badge Grid
+    try:
+        for idx, (display_uid, vin) in enumerate(valid_items):
+            if idx > 0 and idx % per_page == 0:
+                printer.newPage()
+            slot = idx % per_page
+            row = slot // QR_COLS
+            col = slot % QR_COLS
+            bx = offset_x + col * (badge_w + gap_x)
+            by = offset_y + row * (badge_h + gap_y)
+            _draw_qr_badge(painter, bx, by, badge_w, badge_h, dpi, display_uid, vin, header_font, vin_font)
+    finally:
+        painter.end()
+
+    if not upload_to_drive:
+        return pdf_path
+
+    # 4. Upload Compiled PDF to Google Drive
     success, web_link, err_msg = upload_file_to_drive_sync(
         local_filepath=pdf_path,
         drive_filename=default_filename,
-        subfolder_name=SUBFOLDER_QR_CODES
+        subfolder_name=SUBFOLDER_QR_CODES,
     )
 
-    # 7. Feedback Notification
+    # 5. Feedback Notification
     if parent_widget:
         if success:
             QMessageBox.information(
                 parent_widget,
                 "Google Drive Sync Complete",
                 f"✅ QR Code Sheet generated and uploaded successfully!\n\n"
-                f"File: {default_filename}\n\nLink: {web_link}"
+                f"File: {default_filename}\n\nLink: {web_link}",
             )
         else:
             QMessageBox.warning(
                 parent_widget,
                 "Google Drive Sync Warning",
                 f"⚠️ QR Sheet saved locally, but failed to upload to Google Drive.\n\n"
-                f"Details: {err_msg}"
+                f"Details: {err_msg}",
             )
 
     return web_link
@@ -232,7 +259,7 @@ class QRGeneratorDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        lbl_header = QLabel("🖨️ Fleet QR Code Generator")
+        lbl_header = QLabel("🖨️ Fleet QR Code Generator (4-Across / 24 per Sheet)")
         lbl_header.setFont(QFont(get_default_font_family(), 14, QFont.Weight.Bold))
         lbl_header.setStyleSheet("color: #89B4FA;")
         layout.addWidget(lbl_header)
@@ -285,7 +312,9 @@ class QRGeneratorDialog(QDialog):
         ctrl_layout.addStretch()
 
         btn_gen_roster = QPushButton("⚡ Generate PDF Sheet")
-        btn_gen_roster.setStyleSheet("background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px; padding: 6px 12px;")
+        btn_gen_roster.setStyleSheet(
+            "background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px; padding: 6px 12px;"
+        )
         btn_gen_roster.clicked.connect(self.generate_from_roster)
         ctrl_layout.addWidget(btn_gen_roster)
 
@@ -307,7 +336,6 @@ class QRGeneratorDialog(QDialog):
         if df.empty:
             return
 
-        # Sort roster numerically by Unit ID
         def sort_key(row):
             uid = str(row.get('unit_id') or str(row.get('vehicle_id', '')).split('_')[-1])
             return int(uid) if uid.isdigit() else 999999
@@ -365,21 +393,27 @@ class QRGeneratorDialog(QDialog):
         tab_layout.addWidget(QLabel("Unit ID:"))
         self.txt_single_vid = QLineEdit()
         self.txt_single_vid.setFixedHeight(32)
-        self.txt_single_vid.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 5px; padding-left: 8px;")
+        self.txt_single_vid.setStyleSheet(
+            "background-color: #313244; color: #CDD6F4; border-radius: 5px; padding-left: 8px;"
+        )
         tab_layout.addWidget(self.txt_single_vid)
 
         tab_layout.addWidget(QLabel("VIN (17 Characters):"))
         self.txt_single_vin = QLineEdit()
         self.txt_single_vin.setMaxLength(17)
         self.txt_single_vin.setFixedHeight(32)
-        self.txt_single_vin.setStyleSheet("background-color: #313244; color: #CDD6F4; border-radius: 5px; padding-left: 8px;")
+        self.txt_single_vin.setStyleSheet(
+            "background-color: #313244; color: #CDD6F4; border-radius: 5px; padding-left: 8px;"
+        )
         tab_layout.addWidget(self.txt_single_vin)
 
         tab_layout.addStretch()
 
         btn_single_gen = QPushButton("⚡ Generate Single Label")
         btn_single_gen.setFixedHeight(38)
-        btn_single_gen.setStyleSheet("background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px;")
+        btn_single_gen.setStyleSheet(
+            "background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px;"
+        )
         btn_single_gen.clicked.connect(self.generate_single)
         tab_layout.addWidget(btn_single_gen)
 
@@ -400,12 +434,16 @@ class QRGeneratorDialog(QDialog):
         tab_layout.addWidget(QLabel("Paste raw VINs or 'UnitID, VIN' rows (one per line):"))
         self.txt_custom_input = QTextEdit()
         self.txt_custom_input.setPlaceholderText("VAN-101, 1FTNE2EW0KDC...\nVAN-102, 1FTNE2EW1KDC...\n1FTNE2EW2KDC...")
-        self.txt_custom_input.setStyleSheet("background-color: #181825; color: #CDD6F4; border: 1px solid #313244; border-radius: 5px;")
+        self.txt_custom_input.setStyleSheet(
+            "background-color: #181825; color: #CDD6F4; border: 1px solid #313244; border-radius: 5px;"
+        )
         tab_layout.addWidget(self.txt_custom_input)
 
         btn_custom_gen = QPushButton("⚡ Parse & Generate Bulk Grid")
         btn_custom_gen.setFixedHeight(38)
-        btn_custom_gen.setStyleSheet("background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px;")
+        btn_custom_gen.setStyleSheet(
+            "background-color: #A6E3A1; color: #11111B; font-weight: bold; border-radius: 5px;"
+        )
         btn_custom_gen.clicked.connect(self.generate_custom)
         tab_layout.addWidget(btn_custom_gen)
 

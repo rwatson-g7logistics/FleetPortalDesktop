@@ -33,7 +33,11 @@ from cloud_sync import (
 )
 from utils.admin_auth import hash_pin, is_admin_unlocked, set_admin_unlocked
 from utils.audit_logger import get_machine_identity, record_audit_event
-from utils.backup_manager import trigger_async_backup, find_vehicle_in_local_snapshots
+from utils.backup_manager import (
+    trigger_async_backup,
+    find_vehicle_in_local_snapshots,
+    trigger_async_approval_promotion,
+)
 from utils.platform_helper import get_default_font_family
 
 if TYPE_CHECKING:
@@ -112,6 +116,16 @@ class AuditViewerDialog(QDialog):
         title_box.addWidget(lbl_sub)
         hdr.addLayout(title_box)
         hdr.addStretch()
+
+        self.btn_approve_day = QPushButton("✅ Approve Daily Archive")
+        self.btn_approve_day.setFixedHeight(34)
+        self.btn_approve_day.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_approve_day.setStyleSheet(
+            "background-color: #313244; color: #A6E3A1; border: 1px solid #A6E3A1; "
+            "font-weight: bold; border-radius: 6px; padding: 0 14px;"
+        )
+        self.btn_approve_day.clicked.connect(self.approve_daily_archive)
+        hdr.addWidget(self.btn_approve_day)
 
         self.btn_admin = QPushButton()
         self.btn_admin.setFixedHeight(34)
@@ -664,11 +678,25 @@ class AuditViewerDialog(QDialog):
         self._acknowledge_seen()
         super().reject()
 
-    def _acknowledge_seen(self) -> None:
-        """Advances last_seen_audit_ts on this machine so acknowledged entries don't re-popup."""
+    def approve_daily_archive(self) -> None:
+        """Marks all entries seen and promotes today's staging snapshot to a 30-day approved archive."""
+        self._acknowledge_seen(promote_snapshot=True)
+        QMessageBox.information(
+            self,
+            "Daily Archive Approved",
+            "✅ Changes acknowledged and today's snapshot has been queued for 30-day approved retention on Google Drive.",
+        )
+
+    def _acknowledge_seen(self, promote_snapshot: bool = False) -> None:
+        """Advances last_seen_audit_ts and promotes today's staging snapshot when approved."""
+        had_unseen = False
         if self.entries:
             newest_ts = max(str(e.get("timestamp") or "") for e in self.entries)
             if newest_ts:
                 prev_seen = self.db.get_meta("last_seen_audit_ts", "")
                 if newest_ts > prev_seen:
                     self.db.set_meta("last_seen_audit_ts", newest_ts)
+                    had_unseen = True
+
+        if promote_snapshot or (self.mode == "login_digest" and had_unseen):
+            trigger_async_approval_promotion(self.db.db_path)

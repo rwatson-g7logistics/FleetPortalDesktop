@@ -17,10 +17,10 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, 
     QPushButton, QTableWidget, QTableWidgetItem, QComboBox, 
     QHeaderView, QDialog, QSpinBox, QMessageBox, QFrame, QFormLayout,
-    QAbstractItemView, QFileDialog, QInputDialog, QScrollArea
+    QAbstractItemView, QFileDialog, QInputDialog, QScrollArea, QMenu
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QColor
+from PySide6.QtGui import QFont, QColor, QAction
 
 # --- UTILITY MODULE IMPORTS ---
 from db_manager import DatabaseManager
@@ -33,11 +33,15 @@ from utils.rental_lifecycle import (
     evaluate_rental_compliance, ExtendRentalDialog, check_and_auto_retire_rentals
 )
 from utils.service_tracker import evaluate_vehicle_health
-from utils.provider_sop import get_sop_for_provider
+from utils.provider_sop import get_sop_for_provider, ProviderSOPEditDialog
 from utils.fuel_card_manager import FuelCardDialog
 
 # --- CLOUD SYNC & FOLDER CONSTANTS ---
-from cloud_sync import upload_file_to_drive_sync, sync_unit_to_fpd_sheet, push_unsynced_vehicles_to_cloud
+from cloud_sync import (
+    upload_file_to_drive_sync, sync_unit_to_fpd_sheet,
+    push_unsynced_vehicles_to_cloud, pull_fpd_master_sheet,
+    update_cloud_vehicle_mileage,
+)
 from config import SUBFOLDER_PAVE, SUBFOLDER_QR_CODES, FPD_SHEET_NAME
 
 
@@ -861,8 +865,6 @@ class FleetView(QWidget):
         """)
 
     def show_notification_menu(self) -> None:
-        from PySide6.QtWidgets import QMenu
-        from PySide6.QtGui import QAction
 
         menu = QMenu(self)
         menu.setStyleSheet("""
@@ -1028,8 +1030,6 @@ class FleetView(QWidget):
 
     def sync_from_cloud_with_feedback(self) -> None:
         """Pulls authoritative data from Google Sheets, updates SQLite, and shows status feedback."""
-        from cloud_sync import pull_fpd_master_sheet
-
         self.btn_refresh.setEnabled(False)
         self.btn_refresh.setText("⏳ Syncing...")
 
@@ -1066,7 +1066,6 @@ class FleetView(QWidget):
 
     def open_sop_config_dialog(self) -> None:
         """Opens modal dialog to customize vendor maintenance and reimbursement rules."""
-        from utils.provider_sop import ProviderSOPEditDialog
         dialog = ProviderSOPEditDialog(self.db, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_data()
@@ -1274,8 +1273,7 @@ class FleetView(QWidget):
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 new_mil = dialog.new_mileage
                 self.db.update_vehicle_mileage(vehicle_id, new_mil)
-
-                from cloud_sync import update_cloud_vehicle_mileage
+                
                 update_cloud_vehicle_mileage(vehicle_id, new_mil)
 
                 self.refresh_data()

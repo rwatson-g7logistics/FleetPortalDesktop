@@ -253,7 +253,6 @@ def get_tire_position_telemetry(vehicle_id: str, current_mileage: int, db_manage
         v_row = v_cur.fetchone()
         prov_tag = v_row['provider'] if v_row else 'Other'
 
-    from utils.provider_sop import get_sop_for_provider
     v_sop = get_sop_for_provider(prov_tag, db_manager)
     t_target = int(v_sop.get('tire_reimburse_miles', 10000))
     t_early = max(0, t_target - int(v_sop.get('tire_warning_window', 1000)))

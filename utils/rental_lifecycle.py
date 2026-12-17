@@ -6,6 +6,7 @@ contract date extensions, and cloud un-retirement workflows.
 """
 
 import os
+import pandas as pd
 from datetime import datetime, date
 from typing import Optional, Dict, Any, Tuple
 
@@ -294,7 +295,6 @@ class ExtendRentalDialog(QDialog):
             restored_dict['insurance'] = new_ins
             restored_dict['return_date'] = new_return
             restored_dict['status'] = 'Active'
-            import pandas as pd
             self.db.save_vehicles_bulk(pd.DataFrame([restored_dict]))
 
             QMessageBox.information(self, "Retirement Cancelled", f"✅ Unit {self.unit_id} restored to active fleet!\nUploaded documents saved to unit folder.")

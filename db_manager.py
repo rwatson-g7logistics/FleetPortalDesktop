@@ -15,6 +15,13 @@ from config import DB_PATH
 
 from utils.audit_logger import record_audit_event
 from utils.platform_helper import get_app_data_directory
+from utils.unit_id_helper import (
+    build_provider_alias_map,
+    normalize_slug,
+    resolve_unit_identifiers,
+    strip_provider_prefix,
+)
+
 
 class DatabaseManager:
     """Manages local SQLite database operations and sync queuing."""
@@ -158,6 +165,8 @@ class DatabaseManager:
             inv_cols = {row[1] for row in cursor.fetchall()}
             if "unit_cost" not in inv_cols:
                 cursor.execute("ALTER TABLE inventory ADD COLUMN unit_cost REAL DEFAULT 0.0")
+            if "updated_at" not in inv_cols:
+                cursor.execute("ALTER TABLE inventory ADD COLUMN updated_at TEXT DEFAULT ''")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS inventory_usage_logs (
@@ -279,7 +288,7 @@ class DatabaseManager:
 
             # Purge pruned models if previously seeded in local cache
             cursor.execute("""
-                DELETE FROM lookup_vehicle_models 
+                DELETE FROM lookup_vehicle_models
                 WHERE (make = 'Chevrolet' AND model IN ('Express 2500', 'Express 3500'))
                    OR (make = 'Rivian' AND model IN ('EDV 500', 'EDV 700'))
             """)
@@ -309,7 +318,7 @@ class DatabaseManager:
             ]
             cursor.executemany("""
                 INSERT OR IGNORE INTO lookup_provider_sops (
-                    provider_name, oil_pm_interval, tire_reimburse_miles, 
+                    provider_name, oil_pm_interval, tire_reimburse_miles,
                     tire_warning_window, brake_check_interval, alignment_interval, notes
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """, default_sops)
@@ -486,30 +495,49 @@ class DatabaseManager:
             return [dict(r) for r in cursor.fetchall()]
 
     def save_vehicles_bulk(self, vehicles_df: pd.DataFrame) -> None:
-        """Saves or updates a batch of vehicle records from Google Sheets into SQLite."""
+        """Saves or updates a batch of vehicle records with canonical provider-stripped IDs."""
         if vehicles_df.empty:
             return
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            self._ensure_master_vehicles_schema(cursor)
+
             for _, row in vehicles_df.iterrows():
-                vid = str(row.get('Vehicle_ID', row.get('vehicle_id', row.get('Unit_ID', '')))).strip()
+                resolved = resolve_unit_identifiers(
+                    unit_id=str(row.get('Unit_ID', row.get('unit_id', '')) or ''),
+                    vehicle_id=str(row.get('Vehicle_ID', row.get('vehicle_id', '')) or ''),
+                    unit_number=str(row.get('Unit_Number', row.get('unit_number', '')) or ''),
+                    provider=str(row.get('Provider', row.get('provider', '')) or ''),
+                    raw_vin=str(row.get('VIN', row.get('vin', '')) or ''),
+                )
+                vid = resolved["vehicle_id"]
                 if not vid:
                     continue
 
-                raw_mileage = str(row.get('Mileage', row.get('mileage', 0))).replace(',', '').split('.')[0]
+                raw_mileage = str(row.get('Mileage', row.get('mileage', 0)) or 0).replace(',', '').split('.')[0].strip()
                 mileage = int(raw_mileage) if raw_mileage.isdigit() else 0
 
-                raw_interval = str(row.get('Service_Interval', row.get('service_interval', 7500))).split('.')[0]
+                raw_interval = str(row.get('Service_Interval', row.get('service_interval', 7500)) or 7500).split('.')[0].strip()
                 interval = int(raw_interval) if raw_interval.isdigit() else 7500
+
+                unit_type = str(row.get('Unit_Type', row.get('unit_type', '')) or '').strip()
+                card_num = str(row.get('Fuel_Card_Number', row.get('fuel_card_number', '')) or '').strip()
+                card_prov = str(row.get('Fuel_Card_Provider', row.get('fuel_card_provider', '')) or '').strip()
+                if card_num.lower() in ('nan', 'none'):
+                    card_num = ''
+                if card_prov.lower() in ('nan', 'none'):
+                    card_prov = ''
 
                 cursor.execute("""
                     INSERT INTO master_vehicles (
-                        vehicle_id, provider, status, restrictions, location, camera_status,
+                        vehicle_id, unit_id, provider, status, restrictions, location, camera_status,
                         make, model, year, vin, plate, state, mileage, pave_insp,
-                        registration, insurance, size, service_interval, return_date
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        registration, insurance, size, service_interval, return_date,
+                        unit_type, fuel_card_number, fuel_card_provider
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(vehicle_id) DO UPDATE SET
+                        unit_id=excluded.unit_id,
                         provider=excluded.provider,
                         status=excluded.status,
                         restrictions=excluded.restrictions,
@@ -527,27 +555,34 @@ class DatabaseManager:
                         insurance=excluded.insurance,
                         size=excluded.size,
                         service_interval=excluded.service_interval,
-                        return_date=excluded.return_date
+                        return_date=excluded.return_date,
+                        unit_type=CASE WHEN excluded.unit_type != '' THEN excluded.unit_type ELSE master_vehicles.unit_type END,
+                        fuel_card_number=CASE WHEN excluded.fuel_card_number != '' THEN excluded.fuel_card_number ELSE master_vehicles.fuel_card_number END,
+                        fuel_card_provider=CASE WHEN excluded.fuel_card_provider != '' THEN excluded.fuel_card_provider ELSE master_vehicles.fuel_card_provider END
                 """, (
                     vid,
-                    str(row.get('Provider', row.get('provider', ''))),
-                    str(row.get('Status', row.get('status', 'Active'))),
-                    str(row.get('Restrictions', row.get('restrictions', 'Clear'))),
-                    str(row.get('Location', row.get('location', 'WNC4'))),
-                    str(row.get('Camera Status', row.get('camera_status', 'No'))),
-                    str(row.get('Make', row.get('make', ''))),
-                    str(row.get('Model', row.get('model', ''))),
-                    str(row.get('Year', row.get('year', ''))),
-                    str(row.get('VIN', row.get('vin', ''))),
-                    str(row.get('Plate', row.get('plate', ''))),
-                    str(row.get('State', row.get('state', ''))),
+                    resolved["unit_id"],
+                    resolved["provider"],
+                    str(row.get('Status', row.get('status', 'Active')) or 'Active'),
+                    str(row.get('Restrictions', row.get('restrictions', 'Clear')) or 'Clear'),
+                    str(row.get('Location', row.get('location', 'WNC4')) or 'WNC4'),
+                    str(row.get('Camera Status', row.get('camera_status', 'No')) or 'No'),
+                    str(row.get('Make', row.get('make', '')) or ''),
+                    str(row.get('Model', row.get('model', '')) or ''),
+                    str(row.get('Year', row.get('year', '')) or ''),
+                    str(row.get('VIN', row.get('vin', '')) or ''),
+                    str(row.get('Plate', row.get('plate', '')) or ''),
+                    str(row.get('State', row.get('state', '')) or ''),
                     mileage,
-                    str(row.get('PAVE_Insp', row.get('pave_insp', ''))),
-                    str(row.get('Registration', row.get('registration', ''))),
-                    str(row.get('Insurance', row.get('insurance', ''))),
-                    str(row.get('Size', row.get('size', 'L'))),
+                    str(row.get('PAVE_Insp', row.get('pave_insp', '')) or ''),
+                    str(row.get('Registration', row.get('registration', '')) or ''),
+                    str(row.get('Insurance', row.get('insurance', '')) or ''),
+                    str(row.get('Size', row.get('size', 'L')) or 'L'),
                     interval,
-                    str(row.get('Return_Date', row.get('return_date', '')))
+                    str(row.get('Return_Date', row.get('return_date', '')) or ''),
+                    unit_type or 'Fleet',
+                    card_num,
+                    card_prov,
                 ))
             conn.commit()
 
@@ -584,7 +619,8 @@ class DatabaseManager:
         if not row:
             return vehicle_id
         prov = str(row["provider"] or "").strip()
-        uid = str(row["unit_id"] or vehicle_id.split("_")[-1]).strip()
+        raw_src = str(row["unit_id"] or vehicle_id).strip()
+        uid = strip_provider_prefix(raw_src, known_provider=prov)["unit_id"] or raw_src
         return f"{prov} #{uid}".strip() if prov else uid
 
     def update_vehicle_field(
@@ -644,24 +680,54 @@ class DatabaseManager:
         )
 
     def save_single_vehicle(self, vehicle_data: Dict[str, Any]) -> None:
-        """Inserts a new unit into SQLite, logs ADD_UNIT audit, and enqueues sync."""
-        vid = str(vehicle_data.get('vehicle_id', '')).strip()
-        prov = str(vehicle_data.get('provider', '')).strip()
-        uid = str(vehicle_data.get('unit_id') or vid.split('_')[-1]).strip()
+        """Inserts or updates a unit in SQLite, logs ADD_UNIT/UPDATE audit, and enqueues sync."""
+        clean_data = dict(vehicle_data)
+        resolved = resolve_unit_identifiers(
+            unit_id=str(clean_data.get("unit_id", "")),
+            vehicle_id=str(clean_data.get("vehicle_id", "")),
+            unit_number=str(clean_data.get("unit_number", "")),
+            provider=str(clean_data.get("provider", "")),
+            raw_vin=str(clean_data.get("vin", "")),
+        )
+        vid = resolved["vehicle_id"]
+        prov = resolved["provider"]
+        uid = resolved["unit_id"]
+
+        clean_data["vehicle_id"] = vid
+        clean_data["provider"] = prov
+        clean_data["unit_id"] = uid
+        clean_data.pop("unit_number", None)
+        if not vid:
+            return
+
+        with self.get_connection() as conn:
+            existing = conn.execute(
+                "SELECT year, make, model, vin, mileage FROM master_vehicles WHERE vehicle_id = ?",
+                (vid,),
+            ).fetchone()
+
+        old_summary = (
+            f"{existing['year'] or ''} {existing['make'] or ''} {existing['model'] or ''} | "
+            f"VIN: {existing['vin'] or ''} | Mileage: {existing['mileage'] or 0}"
+        ).strip() if existing else ""
+
         label = f"{prov} #{uid}".strip() if prov else vid
         summary = (
-            f"{vehicle_data.get('year', '')} {vehicle_data.get('make', '')} "
-            f"{vehicle_data.get('model', '')} | VIN: {vehicle_data.get('vin', '')} | "
-            f"Mileage: {vehicle_data.get('mileage', 0)}"
+            f"{clean_data.get('year', '')} {clean_data.get('make', '')} "
+            f"{clean_data.get('model', '')} | VIN: {clean_data.get('vin', '')} | "
+            f"Mileage: {clean_data.get('mileage', 0)}"
         ).strip()
 
-        df = pd.DataFrame([vehicle_data])
+        df = pd.DataFrame([clean_data])
         self.save_vehicles_bulk(df)
-        self._emit_audit(vid, label, "unit_lifecycle", "", f"Added: {summary}", action_type="ADD_UNIT")
+        if existing:
+            self._emit_audit(vid, label, "unit_lifecycle", old_summary, f"Updated: {summary}", action_type="UPDATE")
+        else:
+            self._emit_audit(vid, label, "unit_lifecycle", "", f"Added: {summary}", action_type="ADD_UNIT")
         self.enqueue_mutation(
             action_type="ADD_UNIT",
             target_id=vid,
-            payload=vehicle_data
+            payload=clean_data,
         )
 
     # --- VEHICLE PURGE & RETIREMENT ---
@@ -704,20 +770,39 @@ class DatabaseManager:
             cursor = conn.cursor()
             self._ensure_master_vehicles_schema(cursor)
 
-            # Snapshot existing local fuel cards before refresh
-            cursor.execute("SELECT vehicle_id, fuel_card_number, fuel_card_provider FROM master_vehicles")
-            local_cards = {
-                str(r['vehicle_id']): (
-                    str(r['fuel_card_number'] or '').strip(),
-                    str(r['fuel_card_provider'] or '').strip()
+            # Snapshot existing local fuel cards by both vehicle_id and (provider_group, unit_id)
+            cursor.execute("SELECT vehicle_id, unit_id, provider, fuel_card_number, fuel_card_provider FROM master_vehicles")
+            local_cards_by_vid: Dict[str, tuple] = {}
+            local_cards_by_key: Dict[tuple, tuple] = {}
+            for r in cursor.fetchall():
+                c_num = str(r['fuel_card_number'] or '').strip()
+                c_prov = str(r['fuel_card_provider'] or '').strip()
+                if not c_num:
+                    continue
+                old_vid = str(r['vehicle_id'] or '').strip()
+                local_cards_by_vid[old_vid] = (c_num, c_prov)
+                r_res = resolve_unit_identifiers(
+                    unit_id=str(r['unit_id'] or ''),
+                    vehicle_id=old_vid,
+                    provider=str(r['provider'] or ''),
                 )
-                for r in cursor.fetchall()
-            }
+                r_amap = build_provider_alias_map(extra_providers=[r_res['provider']] if r_res['provider'] else None)
+                r_grp = r_amap.get(r_res['provider'].lower()) or r_amap.get(normalize_slug(r_res['provider']), '')
+                r_unorm = r_res['unit_id'].lstrip('0').lower() or r_res['unit_id'].lower()
+                if r_grp and r_unorm:
+                    local_cards_by_key[(r_grp, r_unorm)] = (c_num, c_prov)
 
             cursor.execute("DELETE FROM master_vehicles")
 
             for _, row in df.iterrows():
-                vid = str(row.get('vehicle_id', '')).strip()
+                resolved = resolve_unit_identifiers(
+                    unit_id=str(row.get('unit_id', '') or ''),
+                    vehicle_id=str(row.get('vehicle_id', '') or ''),
+                    unit_number=str(row.get('unit_number', '') or ''),
+                    provider=str(row.get('provider', '') or ''),
+                    raw_vin=str(row.get('vin', '') or ''),
+                )
+                vid = resolved["vehicle_id"]
                 if not vid:
                     continue
 
@@ -728,11 +813,17 @@ class DatabaseManager:
                 if cloud_prov.lower() in ('nan', 'none'):
                     cloud_prov = ''
 
-                # Keep local card if cloud cell is still empty
-                if not cloud_card and vid in local_cards and local_cards[vid][0]:
-                    cloud_card, cloud_prov = local_cards[vid]
+                if not cloud_card:
+                    if vid in local_cards_by_vid:
+                        cloud_card, cloud_prov = local_cards_by_vid[vid]
+                    else:
+                        amap = build_provider_alias_map(extra_providers=[resolved['provider']] if resolved['provider'] else None)
+                        p_grp = amap.get(resolved['provider'].lower()) or amap.get(normalize_slug(resolved['provider']), '')
+                        u_norm = resolved['unit_id'].lstrip('0').lower() or resolved['unit_id'].lower()
+                        if p_grp and u_norm and (p_grp, u_norm) in local_cards_by_key:
+                            cloud_card, cloud_prov = local_cards_by_key[(p_grp, u_norm)]
 
-                raw_mil = str(row.get('mileage', 0)).replace(',', '').split('.')[0]
+                raw_mil = str(row.get('mileage', 0) or 0).replace(',', '').split('.')[0].strip()
                 mil_val = int(raw_mil) if raw_mil.isdigit() else 0
 
                 cursor.execute("""
@@ -745,27 +836,27 @@ class DatabaseManager:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     vid,
-                    str(row.get('unit_id') or vid.split('_')[-1]),
-                    str(row.get('provider', '')),
-                    str(row.get('status', 'Active')),
-                    str(row.get('restrictions', 'Clear')),
-                    str(row.get('location', 'WNC4')),
-                    str(row.get('camera_status', 'No')),
-                    str(row.get('make', '')),
-                    str(row.get('model', '')),
-                    str(row.get('year', '')),
-                    str(row.get('vin', '')),
-                    str(row.get('plate', '')),
-                    str(row.get('state', '')),
+                    resolved["unit_id"],
+                    resolved["provider"],
+                    str(row.get('status', 'Active') or 'Active'),
+                    str(row.get('restrictions', 'Clear') or 'Clear'),
+                    str(row.get('location', 'WNC4') or 'WNC4'),
+                    str(row.get('camera_status', 'No') or 'No'),
+                    str(row.get('make', '') or ''),
+                    str(row.get('model', '') or ''),
+                    str(row.get('year', '') or ''),
+                    str(row.get('vin', '') or ''),
+                    str(row.get('plate', '') or ''),
+                    str(row.get('state', '') or ''),
                     mil_val,
-                    str(row.get('pave_insp', '')),
-                    str(row.get('registration', '')),
-                    str(row.get('insurance', '')),
-                    str(row.get('return_date', '')),
-                    str(row.get('unit_type', 'Standard')),
-                    str(row.get('size', 'L')),
+                    str(row.get('pave_insp', '') or ''),
+                    str(row.get('registration', '') or ''),
+                    str(row.get('insurance', '') or ''),
+                    str(row.get('return_date', '') or ''),
+                    str(row.get('unit_type', 'Standard') or 'Standard'),
+                    str(row.get('size', 'L') or 'L'),
                     cloud_card,
-                    cloud_prov
+                    cloud_prov,
                 ))
             conn.commit()
 
@@ -808,8 +899,8 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                UPDATE sync_queue 
-                SET status = 'SYNCED', synced_at = ? 
+                UPDATE sync_queue
+                SET status = 'SYNCED', synced_at = ?
                 WHERE id = ?
             """, (datetime.utcnow().isoformat(), queue_id))
             conn.commit()
@@ -952,7 +1043,10 @@ class DatabaseManager:
             """)
             existing_keys = {
                 (
-                    str(r['vehicle_id'] or '').strip(),
+                    (
+                        resolve_unit_identifiers(vehicle_id=str(r['vehicle_id'] or ''))["vehicle_id"]
+                        or str(r['vehicle_id'] or '').strip()
+                    ).lower(),
                     str(r['date'] or '').strip(),
                     str(r['service_type'] or '').strip(),
                     int(r['mileage'] or 0),
@@ -974,7 +1068,13 @@ class DatabaseManager:
                     return default
 
             for rec in records:
-                vid = str(rec.get('Vehicle_ID') or rec.get('vehicle_id') or '').strip()
+                raw_vid = str(rec.get('Vehicle_ID') or rec.get('vehicle_id') or '').strip()
+                raw_uid = str(rec.get('Unit_ID') or rec.get('unit_id') or '').strip()
+                raw_prov = str(rec.get('Provider') or rec.get('provider') or '').strip()
+                raw_vin = str(rec.get('VIN') or rec.get('vin') or '').strip()
+                vid = resolve_unit_identifiers(
+                    unit_id=raw_uid, vehicle_id=raw_vid, provider=raw_prov, raw_vin=raw_vin
+                )["vehicle_id"] or raw_vid
                 if not vid:
                     continue
 
@@ -983,7 +1083,7 @@ class DatabaseManager:
                 mil_val = _to_int(rec.get('Mileage') if 'Mileage' in rec else rec.get('mileage', 0))
                 inv_val = str(rec.get('Invoice_Num') or rec.get('invoice_num') or '').strip()
 
-                dedup_key = (vid, dt_val, svc_val, mil_val, inv_val)
+                dedup_key = (vid.lower(), dt_val, svc_val, mil_val, inv_val)
                 if dedup_key in existing_keys:
                     continue
 
@@ -997,7 +1097,7 @@ class DatabaseManager:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     vid,
-                    str(rec.get('VIN') or rec.get('vin') or '').strip(),
+                    raw_vin,
                     dt_val,
                     svc_val,
                     mil_val,
@@ -1248,25 +1348,43 @@ class DatabaseManager:
         notes: str = "",
         unit_cost: float = 0.0,
     ) -> None:
-        """Re-inserts or restores an inventory row during an Admin Revert."""
+        """Re-inserts or restores an inventory row during an Admin Revert and queues cloud sync."""
+        clean_name = item_name.strip()
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self.get_connection() as conn:
             conn.execute("""
-                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes, unit_cost)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO inventory (
+                    item_name, category, quantity, min_threshold,
+                    reorder_link, notes, unit_cost, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_name) DO UPDATE SET
                     quantity = excluded.quantity,
                     min_threshold = excluded.min_threshold,
-                    unit_cost = excluded.unit_cost
+                    unit_cost = excluded.unit_cost,
+                    updated_at = excluded.updated_at
             """, (
-                item_name.strip(),
+                clean_name,
                 category,
                 int(quantity),
                 int(min_threshold),
                 reorder_link,
                 notes,
                 float(unit_cost or 0.0),
+                ts,
             ))
             conn.commit()
+
+        self.enqueue_mutation("SYNC_INVENTORY", clean_name, {
+            "item_name": clean_name,
+            "category": category,
+            "quantity": int(quantity),
+            "unit_cost": float(unit_cost or 0.0),
+            "min_threshold": int(min_threshold),
+            "reorder_link": reorder_link,
+            "notes": notes,
+            "updated_at": ts,
+        })
 
     def restore_sop_from_summary(self, provider_name: str, old_summary: str) -> bool:
         """Parses 'Oil:X | Tire:Y | Brake:Z' and restores vendor SOP thresholds without re-queuing SOP_UPDATE."""
@@ -1296,7 +1414,7 @@ class DatabaseManager:
             ))
             conn.commit()
             return cursor.rowcount > 0
-    
+
     # --- INVENTORY & VENDORS ---
 
     def get_vendor_list(self) -> List[str]:
@@ -1317,72 +1435,113 @@ class DatabaseManager:
 
     def update_item_quantity(self, item_name: str, new_qty: int) -> None:
         old_qty = 0
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sync_payload: Optional[Dict[str, Any]] = None
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            row = cursor.execute("SELECT quantity FROM inventory WHERE item_name = ?", (item_name,)).fetchone()
+            row = cursor.execute("SELECT * FROM inventory WHERE item_name = ?", (item_name,)).fetchone()
             if row:
                 old_qty = int(row["quantity"] or 0)
-            cursor.execute("UPDATE inventory SET quantity = ? WHERE item_name = ?", (new_qty, item_name))
+                sync_payload = {
+                    "item_name": str(row["item_name"]),
+                    "category": str(row["category"] or "General"),
+                    "quantity": int(new_qty),
+                    "unit_cost": float(row["unit_cost"] or 0.0) if "unit_cost" in row.keys() else 0.0,
+                    "min_threshold": int(row["min_threshold"] or 2),
+                    "reorder_link": str(row["reorder_link"] or ""),
+                    "notes": str(row["notes"] or ""),
+                    "updated_at": ts,
+                }
+            cursor.execute(
+                "UPDATE inventory SET quantity = ?, updated_at = ? WHERE item_name = ?",
+                (int(new_qty), ts, item_name),
+            )
             conn.commit()
 
         self._emit_audit("", f"Inventory: {item_name}", "quantity", old_qty, new_qty, action_type="INVENTORY")
+        if sync_payload:
+            self.enqueue_mutation("SYNC_INVENTORY", item_name, sync_payload)
 
     def add_inventory_item(self, item_data: Dict[str, Any]) -> None:
-        """Inserts a new inventory SKU with unit_cost and logs an INVENTORY audit entry."""
+        """Inserts a new inventory SKU with unit_cost, logs audit, and queues FPD_Inventory sync."""
         clean_name = str(item_data.get("item_name", "")).strip()
+        category = str(item_data.get("category", "General")).strip()
         qty = int(item_data.get("quantity", 0) or 0)
         min_t = int(item_data.get("min_threshold", 2) or 2)
         unit_cost = float(item_data.get("unit_cost", 0.0) or 0.0)
+        reorder_link = str(item_data.get("reorder_link", "")).strip()
+        notes = str(item_data.get("notes", "")).strip()
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         with self.get_connection() as conn:
             conn.execute("""
-                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes, unit_cost)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                clean_name,
-                str(item_data.get("category", "General")).strip(),
-                qty,
-                min_t,
-                str(item_data.get("reorder_link", "")).strip(),
-                str(item_data.get("notes", "")).strip(),
-                unit_cost,
-            ))
+                INSERT INTO inventory (
+                    item_name, category, quantity, min_threshold,
+                    reorder_link, notes, unit_cost, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (clean_name, category, qty, min_t, reorder_link, notes, unit_cost, ts))
             conn.commit()
 
         new_summary = f"{clean_name} (Qty: {qty}, Min: {min_t}, Cost: ${unit_cost:.2f})"
         self._emit_audit("", f"Inventory: {clean_name}", "inventory_item", "", new_summary, action_type="INVENTORY")
+        self.enqueue_mutation("SYNC_INVENTORY", clean_name, {
+            "item_name": clean_name,
+            "category": category,
+            "quantity": qty,
+            "unit_cost": unit_cost,
+            "min_threshold": min_t,
+            "reorder_link": reorder_link,
+            "notes": notes,
+            "updated_at": ts,
+        })
 
     def update_inventory_item(self, item_data: Dict[str, Any]) -> None:
         old_summary = ""
+        old_name = ""
+        clean_name = str(item_data["item_name"]).strip()
+        category = str(item_data["category"]).strip()
+        qty = int(item_data["quantity"] or 0)
+        min_t = int(item_data["min_threshold"] or 2)
+        reorder_link = str(item_data.get("reorder_link", "")).strip()
+        notes = str(item_data.get("notes", "")).strip()
         unit_cost = float(item_data.get("unit_cost", 0.0) or 0.0)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
             row = cursor.execute("SELECT * FROM inventory WHERE id = ?", (item_data["id"],)).fetchone()
             if row:
+                old_name = str(row["item_name"] or "")
                 old_cost = float(row["unit_cost"] or 0.0) if "unit_cost" in row.keys() else 0.0
                 old_summary = (
-                    f"{row['item_name']} (Qty: {row['quantity']}, Min: {row['min_threshold']}, "
+                    f"{old_name} (Qty: {row['quantity']}, Min: {row['min_threshold']}, "
                     f"Cost: ${old_cost:.2f})"
                 )
             cursor.execute("""
                 UPDATE inventory SET
                     item_name = ?, category = ?, quantity = ?,
-                    min_threshold = ?, reorder_link = ?, notes = ?, unit_cost = ?
+                    min_threshold = ?, reorder_link = ?, notes = ?,
+                    unit_cost = ?, updated_at = ?
                 WHERE id = ?
-            """, (
-                item_data['item_name'], item_data['category'], item_data['quantity'],
-                item_data['min_threshold'], item_data['reorder_link'],
-                item_data['notes'], unit_cost, item_data['id']
-            ))
+            """, (clean_name, category, qty, min_t, reorder_link, notes, unit_cost, ts, item_data["id"]))
             conn.commit()
 
-        new_summary = (
-            f"{item_data['item_name']} (Qty: {item_data['quantity']}, "
-            f"Min: {item_data['min_threshold']}, Cost: ${unit_cost:.2f})"
-        )
+        new_summary = f"{clean_name} (Qty: {qty}, Min: {min_t}, Cost: ${unit_cost:.2f})"
         self._emit_audit(
-            "", f"Inventory: {item_data['item_name']}", "inventory_item", old_summary, new_summary, action_type="INVENTORY"
+            "", f"Inventory: {clean_name}", "inventory_item", old_summary, new_summary, action_type="INVENTORY"
         )
+        self.enqueue_mutation("SYNC_INVENTORY", clean_name, {
+            "old_item_name": old_name,
+            "item_name": clean_name,
+            "category": category,
+            "quantity": qty,
+            "unit_cost": unit_cost,
+            "min_threshold": min_t,
+            "reorder_link": reorder_link,
+            "notes": notes,
+            "updated_at": ts,
+        })
 
     def _record_parts_usage_row(
         self,
@@ -1435,22 +1594,22 @@ class DatabaseManager:
     ) -> Optional[Dict[str, Any]]:
         """
         Deducts stock for a manually issued shop part, logs cost against vehicle_id,
-        emits an INVENTORY audit entry, and queues LOG_PARTS_USAGE for cloud sync.
+        emits an INVENTORY audit entry, and queues SYNC_INVENTORY + LOG_PARTS_USAGE.
         """
         if qty_used <= 0:
             return None
 
         payload: Optional[Dict[str, Any]] = None
+        inv_sync_payload: Optional[Dict[str, Any]] = None
         item_name = ""
         cur_qty = 0
         new_qty = 0
         unit_label = vehicle_id
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            row = cursor.execute(
-                "SELECT id, item_name, quantity, unit_cost FROM inventory WHERE id = ?", (int(item_id),)
-            ).fetchone()
+            row = cursor.execute("SELECT * FROM inventory WHERE id = ?", (int(item_id),)).fetchone()
             if not row:
                 return None
 
@@ -1463,7 +1622,20 @@ class DatabaseManager:
 
             new_qty = max(0, cur_qty - actual_qty)
             unit_label = self._get_unit_label(cursor, vehicle_id) if vehicle_id else "General Shop"
-            cursor.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_qty, int(item_id)))
+            cursor.execute(
+                "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                (new_qty, ts, int(item_id)),
+            )
+            inv_sync_payload = {
+                "item_name": item_name,
+                "category": str(row["category"] or "General"),
+                "quantity": new_qty,
+                "unit_cost": unit_cost,
+                "min_threshold": int(row["min_threshold"] or 2),
+                "reorder_link": str(row["reorder_link"] or ""),
+                "notes": str(row["notes"] or ""),
+                "updated_at": ts,
+            }
             payload = self._record_parts_usage_row(
                 cursor=cursor,
                 vehicle_id=vehicle_id,
@@ -1486,6 +1658,8 @@ class DatabaseManager:
                 new_qty,
                 action_type="INVENTORY",
             )
+            if inv_sync_payload:
+                self.enqueue_mutation("SYNC_INVENTORY", item_name, inv_sync_payload)
             self.enqueue_mutation("LOG_PARTS_USAGE", vehicle_id or item_name, payload)
         return payload
 
@@ -1543,7 +1717,12 @@ class DatabaseManager:
                 if not ts_val or not item_val:
                     continue
 
-                vid_val = str(rec.get("Vehicle_ID") or rec.get("vehicle_id") or "").strip()
+                raw_vid = str(rec.get("Vehicle_ID") or rec.get("vehicle_id") or "").strip()
+                vid_val = (
+                    resolve_unit_identifiers(vehicle_id=raw_vid)["vehicle_id"] or raw_vid
+                    if raw_vid
+                    else ""
+                )
                 dt_val = str(rec.get("Date") or rec.get("date") or ts_val[:10]).strip()
                 qty_val = _to_int(rec.get("Qty_Used") if "Qty_Used" in rec else rec.get("qty_used", 0))
                 u_cost = _to_float(rec.get("Unit_Cost") if "Unit_Cost" in rec else rec.get("unit_cost", 0.0))
@@ -1570,22 +1749,138 @@ class DatabaseManager:
             conn.commit()
         return inserted
 
+    def hydrate_inventory_from_cloud(self, records: List[Dict[str, Any]]) -> tuple:
+        """
+        Reconciles local inventory with authoritative FPD_Inventory rows.
+        Protects any SKU with an unsynced local SYNC_INVENTORY / DELETE_INVENTORY mutation.
+        Returns (added_count, updated_count, removed_count).
+        """
+        pending_names = {
+            str(m.get("target_id") or "").strip().lower()
+            for m in self.get_pending_mutations()
+            if m.get("action_type") in ("SYNC_INVENTORY", "DELETE_INVENTORY")
+        }
+
+        def _to_int(val: Any, default: int = 0) -> int:
+            try:
+                return int(float(str(val).replace(",", "").strip())) if str(val).strip() not in ("", "None", "nan") else default
+            except (ValueError, TypeError):
+                return default
+
+        def _to_float(val: Any, default: float = 0.0) -> float:
+            try:
+                return float(str(val).replace("$", "").replace(",", "").strip()) if str(val).strip() not in ("", "None", "nan") else default
+            except (ValueError, TypeError):
+                return default
+
+        added = 0
+        updated = 0
+        removed = 0
+        cloud_names = set()
+
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            local_map = {
+                str(r["item_name"] or "").strip().lower(): dict(r)
+                for r in cursor.execute("SELECT * FROM inventory").fetchall()
+            }
+
+            for rec in records:
+                name_val = str(rec.get("Item_Name") or rec.get("item_name") or "").strip()
+                if not name_val:
+                    continue
+                key = name_val.lower()
+                cloud_names.add(key)
+
+                if key in pending_names:
+                    continue
+
+                cat_val = str(rec.get("Category") or rec.get("category") or "General").strip()
+                qty_val = _to_int(rec.get("Quantity") if "Quantity" in rec else rec.get("quantity", 0))
+                cost_val = _to_float(rec.get("Unit_Cost") if "Unit_Cost" in rec else rec.get("unit_cost", 0.0))
+                min_val = _to_int(rec.get("Min_Threshold") if "Min_Threshold" in rec else rec.get("min_threshold", 2), 2)
+                link_val = str(rec.get("Reorder_Link") if "Reorder_Link" in rec else rec.get("reorder_link", "")).strip()
+                notes_val = str(rec.get("Notes") if "Notes" in rec else rec.get("notes", "")).strip()
+                upd_val = str(rec.get("Updated_At") if "Updated_At" in rec else rec.get("updated_at", "")).strip()
+
+                existing = local_map.get(key)
+                if not existing:
+                    cursor.execute("""
+                        INSERT INTO inventory (
+                            item_name, category, quantity, min_threshold,
+                            reorder_link, notes, unit_cost, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (name_val, cat_val, qty_val, min_val, link_val, notes_val, cost_val, upd_val))
+                    added += 1
+                else:
+                    local_upd = str(existing.get("updated_at") or "").strip()
+                    if not local_upd or upd_val >= local_upd:
+                        changed = (
+                            str(existing.get("category") or "") != cat_val
+                            or int(existing.get("quantity") or 0) != qty_val
+                            or round(float(existing.get("unit_cost") or 0.0), 2) != round(cost_val, 2)
+                            or int(existing.get("min_threshold") or 2) != min_val
+                            or str(existing.get("reorder_link") or "") != link_val
+                            or str(existing.get("notes") or "") != notes_val
+                        )
+                        if changed or (upd_val and upd_val != local_upd):
+                            cursor.execute("""
+                                UPDATE inventory SET
+                                    item_name = ?, category = ?, quantity = ?,
+                                    min_threshold = ?, reorder_link = ?, notes = ?,
+                                    unit_cost = ?, updated_at = ?
+                                WHERE id = ?
+                            """, (name_val, cat_val, qty_val, min_val, link_val, notes_val, cost_val, upd_val, existing["id"]))
+                            if changed:
+                                updated += 1
+
+            # Remove local SKUs deleted on another machine (skipping any with pending local writes)
+            for key, existing in local_map.items():
+                if key not in cloud_names and key not in pending_names:
+                    cursor.execute("DELETE FROM inventory WHERE id = ?", (existing["id"],))
+                    removed += 1
+
+            conn.commit()
+        return added, updated, removed
+
     def delete_inventory_item(self, item_id: int) -> None:
         deleted_label = f"Item #{item_id}"
+        deleted_name = ""
         old_summary = ""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            row = cursor.execute("SELECT item_name, quantity FROM inventory WHERE id = ?", (item_id,)).fetchone()
+            row = cursor.execute("SELECT * FROM inventory WHERE id = ?", (item_id,)).fetchone()
             if row:
-                deleted_label = f"Inventory: {row['item_name']}"
-                old_summary = f"{row['item_name']} (Qty: {row['quantity']})"
+                deleted_name = str(row["item_name"] or "").strip()
+                old_cost = float(row["unit_cost"] or 0.0) if "unit_cost" in row.keys() else 0.0
+                deleted_label = f"Inventory: {deleted_name}"
+                old_summary = (
+                    f"{deleted_name} (Qty: {row['quantity']}, "
+                    f"Min: {row['min_threshold']}, Cost: ${old_cost:.2f})"
+                )
             cursor.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
             conn.commit()
 
         self._emit_audit("", deleted_label, "inventory_item", old_summary, "Deleted", action_type="INVENTORY")
+        if deleted_name:
+            self.enqueue_mutation("DELETE_INVENTORY", deleted_name, {"item_name": deleted_name})
 
     def save_service_record(self, data: Dict[str, Any]) -> None:
         """Persists maintenance event, inspection telemetry, and payment route to SQLite."""
+        clean_data = dict(data)
+        raw_vid = str(clean_data.get('vehicle_id', '') or '').strip()
+        resolved = resolve_unit_identifiers(
+            unit_id=str(clean_data.get('unit_id', '') or ''),
+            vehicle_id=raw_vid,
+            unit_number=str(clean_data.get('unit_number', '') or ''),
+            provider=str(clean_data.get('provider', '') or ''),
+            raw_vin=str(clean_data.get('vin', '') or ''),
+        )
+        vid = resolved["vehicle_id"] or raw_vid
+        clean_data["vehicle_id"] = vid
+        clean_data.pop("unit_number", None)
+        data = clean_data
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -1629,8 +1924,8 @@ class DatabaseManager:
             label = f"{row['provider']} #{row['unit_id']}".strip() if (row and row["provider"]) else vid
 
             cursor.execute("""
-                UPDATE master_vehicles 
-                SET mileage = MAX(COALESCE(mileage, 0), ?) 
+                UPDATE master_vehicles
+                SET mileage = MAX(COALESCE(mileage, 0), ?)
                 WHERE vehicle_id = ?
             """, (svc_mil, vid))
             conn.commit()
@@ -1662,44 +1957,71 @@ class DatabaseManager:
     ) -> List[Dict[str, Any]]:
         """
         Deducts matching in-house stock for a logged service event, records unit costs
-        in inventory_usage_logs, and emits audit + cloud sync mutations safely post-commit.
-        Returns the list of deducted usage payloads.
+        in inventory_usage_logs, and emits audit + FPD_Inventory/FPD_Parts_Usage_Log
+        sync mutations safely post-commit.
         """
         deducted_payloads: List[Dict[str, Any]] = []
         pending_audits: List[tuple] = []
+        pending_inv_syncs: List[Dict[str, Any]] = []
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        tire_deducted_once = False
+
+        stop_words = {
+            "stock", "bulk", "tire", "tires", "ford", "transit", "promaster",
+            "sprinter", "mercedes", "benz", "ram", "van", "vans", "fleet",
+            "amzn", "unit", "heavy", "duty", "high", "roof", "front", "rear",
+            "left", "right", "side", "driver", "passenger", "part", "parts",
+            "replacement", "replaced", "install", "installed", "assy",
+            "assembly", "kit", "size", "inch", "quart", "gallon", "liter",
+            "bottle",
+        }
+
+        def _tokenize(raw: str) -> set:
+            cleaned = "".join(ch if ch.isalnum() else " " for ch in str(raw or "").lower())
+            return {tok for tok in cleaned.split() if len(tok) >= 3 and tok not in stop_words}
+
+        repair_tokens = _tokenize(repair_text)
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, item_name, quantity, unit_cost FROM inventory")
-            items = cursor.fetchall()
+            items = cursor.execute("SELECT * FROM inventory").fetchall()
 
             for item in items:
-                item_id = item['id']
-                raw_name = str(item['item_name'])
+                item_id = item["id"]
+                raw_name = str(item["item_name"])
                 item_name = raw_name.lower()
-                cur_qty = int(item['quantity'] or 0)
-                unit_cost = float(item['unit_cost'] or 0.0)
+                cur_qty = int(item["quantity"] or 0)
+                unit_cost = float(item["unit_cost"] or 0.0) if "unit_cost" in item.keys() else 0.0
                 qty_to_deduct = 0
+                is_tire_sku = "tire" in item_name or str(item["category"] or "").strip().lower() == "tires"
 
-                if "tire" in service_types.lower() and "tire" in item_name:
-                    if tire_count > 0:
-                        if ("transit" in item_name or "235/65" in item_name) and vehicle_make.lower() == "ford":
+                if is_tire_sku:
+                    if not tire_deducted_once and "tire" in service_types.lower() and tire_count > 0 and cur_qty > 0:
+                        mk = vehicle_make.lower()
+                        if ("transit" in item_name or "235/65" in item_name) and "ford" in mk:
                             qty_to_deduct = tire_count
-                        elif ("ram" in item_name or "225/75" in item_name) and vehicle_make.lower() == "ram":
+                        elif ("ram" in item_name or "promaster" in item_name or "225/75" in item_name) and "ram" in mk:
                             qty_to_deduct = tire_count
-                        elif ("sprinter" in item_name or "245/75" in item_name) and "mercedes" in vehicle_make.lower():
+                        elif ("sprinter" in item_name or "245/75" in item_name) and "mercedes" in mk:
                             qty_to_deduct = tire_count
-
-                if qty_to_deduct == 0 and repair_text:
-                    repair_lower = repair_text.lower()
-                    clean_kw = [k for k in item_name.split() if len(k) > 3 and k not in ['stock', 'bulk', 'tires']]
-                    if any(kw in repair_lower for kw in clean_kw):
-                        qty_to_deduct = 1
+                elif repair_tokens:
+                    sku_tokens = _tokenize(raw_name)
+                    if sku_tokens:
+                        overlap = len(sku_tokens & repair_tokens)
+                        needed = len(sku_tokens) if len(sku_tokens) <= 2 else 2
+                        if overlap >= needed:
+                            qty_to_deduct = 1
 
                 if qty_to_deduct > 0 and cur_qty > 0:
                     actual_deduct = min(cur_qty, qty_to_deduct)
                     new_q = max(0, cur_qty - actual_deduct)
-                    cursor.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_q, item_id))
+                    cursor.execute(
+                        "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                        (new_q, ts, item_id),
+                    )
+                    if is_tire_sku:
+                        tire_deducted_once = True
+
                     payload = self._record_parts_usage_row(
                         cursor=cursor,
                         vehicle_id=vehicle_id,
@@ -1713,12 +2035,24 @@ class DatabaseManager:
                     )
                     deducted_payloads.append(payload)
                     pending_audits.append((raw_name, cur_qty, new_q))
+                    pending_inv_syncs.append({
+                        "item_name": raw_name,
+                        "category": str(item["category"] or "General"),
+                        "quantity": new_q,
+                        "unit_cost": unit_cost,
+                        "min_threshold": int(item["min_threshold"] or 2),
+                        "reorder_link": str(item["reorder_link"] or ""),
+                        "notes": str(item["notes"] or ""),
+                        "updated_at": ts,
+                    })
 
             conn.commit()
 
         # Emit audits & enqueue cloud sync strictly after releasing the SQLite write lock
         for raw_name, old_q, new_q in pending_audits:
             self._emit_audit(vehicle_id, f"Inventory: {raw_name}", "quantity", old_q, new_q, action_type="INVENTORY")
+        for inv_payload in pending_inv_syncs:
+            self.enqueue_mutation("SYNC_INVENTORY", inv_payload["item_name"], inv_payload)
         for payload in deducted_payloads:
             self.enqueue_mutation("LOG_PARTS_USAGE", vehicle_id or payload["item_name"], payload)
 

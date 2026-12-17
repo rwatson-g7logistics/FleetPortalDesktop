@@ -27,6 +27,7 @@ from utils.platform_helper import get_app_data_directory, get_default_font_famil
 from utils.service_tracker import get_subsystem_milestones, get_tire_position_telemetry
 from utils.spell_checker import SpellCheckLineEdit, SpellCheckTextEdit
 from utils.telemetry_sync import link_brake_spinboxes
+from utils.unit_id_helper import strip_provider_prefix
 from views.maintenance_table import MaintenanceHistoryWidget
 from views.unit_parts_table import UnitPartsHistoryWidget, get_unit_spend_totals
 
@@ -41,7 +42,7 @@ class InHouseInspectionDialog(QDialog):
         super().__init__(parent)
         self.db = db_manager
         self.vehicle_id = vehicle_id
-        self.clean_uid = vehicle_id.split("_")[-1]
+        self.clean_uid = strip_provider_prefix(self.vehicle_id)["unit_id"] or self.vehicle_id
         self.focus_corner = focus_corner
 
         with self.db.get_connection() as conn:
@@ -412,7 +413,7 @@ class BrakeInspectionDialog(QDialog):
         super().__init__(parent)
         self.db = db_manager
         self.vehicle_id = vehicle_id
-        self.clean_uid = vehicle_id.split("_")[-1]
+        self.clean_uid = strip_provider_prefix(self.vehicle_id)["unit_id"] or self.vehicle_id
 
         self.setWindowTitle(f"Brake & Rotor Audit — Unit {self.clean_uid}")
         self.setFixedSize(380, 290)
@@ -567,7 +568,7 @@ class UnitServiceView(QWidget):
         super().__init__(parent)
         self.db = db_manager
         self.vehicle_id = str(vehicle_id)
-        self.clean_uid = self.vehicle_id.split("_")[-1]
+        self.clean_uid = strip_provider_prefix(self.vehicle_id)["unit_id"] or self.vehicle_id
         self.v_data: Dict[str, Any] = {}
         self.tire_card_labels: Dict[str, Dict[str, QLabel]] = {}
 

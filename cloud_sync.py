@@ -35,6 +35,13 @@ from config import (
     FPD_ROOT_FOLDER_ID, STRICT_FOLDER_LOCK, FPD_SHEET_NAME, APP_VERSION, GITHUB_LATEST_RELEASE_URL
 )
 from utils.platform_helper import get_app_data_directory
+from utils.unit_id_helper import (
+    build_provider_alias_map,
+    clean_id_text,
+    normalize_slug,
+    resolve_unit_identifiers,
+    strip_provider_prefix,
+)
 
 if TYPE_CHECKING:
     from db_manager import DatabaseManager
@@ -102,40 +109,64 @@ def get_gcp_credentials(interactive: bool = False) -> Optional[Any]:
 
     return creds
 
+
 def get_gspread_client() -> Optional[gspread.Client]:
     """Returns an authorized gspread client instance."""
     creds = get_gcp_credentials(interactive=False)
     return gspread.authorize(creds) if creds else None
 
+
 def parse_vehicle_id(vehicle_id: str) -> Tuple[str, str]:
     """
-    Safely decomposes Vehicle_ID into (canonical_provider, unit_id).
-    Prevents truncation on multi-word providers (e.g. 'u_haul_1' -> 'U-Haul', '1').
+    Decomposes Vehicle_ID / Unit_ID into (canonical_provider, stripped_unit_id).
+    Handles double prefixes, hyphens, spaces, glued prefixes, and multi-word providers.
     """
-    if '_' not in vehicle_id:
-        return 'Fleet', vehicle_id
-
-    prov_tag, unit_id = vehicle_id.rsplit('_', 1)
-    canonical_map = {
-        'u_haul': 'U-Haul',
-        'merchants': 'Merchants',
-        'amzn': 'AMZN',
-        'kingbee': 'Kingbee',
-        'budget': 'Budget',
-        'enterprise': 'Enterprise',
-        'lmr': 'LMR',
-        'hertz': 'Hertz',
-    }
-    clean_tag = prov_tag.lower().strip()
-    provider = canonical_map.get(clean_tag, prov_tag.replace('_', '-').title())
-    return provider, unit_id
+    resolved = resolve_unit_identifiers(vehicle_id=str(vehicle_id or ""))
+    return resolved["provider"] or "Fleet", resolved["unit_id"]
 
 
 def build_vehicle_id(provider: str, unit_id: str) -> str:
-    """Builds compound Vehicle_ID slug from provider and unit number."""
-    clean_prov = provider.lower().replace(' ', '_').replace('-', '_')
-    clean_unit = str(unit_id).lstrip('0') or str(unit_id)
-    return f"{clean_prov}_{clean_unit}"
+    """Builds canonical compound Vehicle_ID slug with provider stripped from unit_id."""
+    resolved = resolve_unit_identifiers(unit_id=str(unit_id or ""), provider=str(provider or ""))
+    return resolved["vehicle_id"]
+
+
+def _unit_identity(raw_unit: str, raw_provider: str = "") -> Tuple[str, str]:
+    """Returns normalized (provider_group, stripped_unit_norm) for resilient sheet matching."""
+    resolved = resolve_unit_identifiers(unit_id=raw_unit, provider=raw_provider)
+    prov = resolved["provider"]
+    alias_map = build_provider_alias_map(extra_providers=[prov] if prov else None)
+    p_grp = ""
+    if prov:
+        p_grp = alias_map.get(prov.lower()) or alias_map.get(normalize_slug(prov), normalize_slug(prov))
+    uid_norm = resolved["unit_id"].lstrip("0").lower() or resolved["unit_id"].lower()
+    return p_grp, uid_norm
+
+
+def _find_unit_row_index(all_rows: list, vehicle_id: str, provider_hint: str = "") -> Optional[int]:
+    """Finds the 1-based MasterSheet row index even if Col A still holds a legacy prefix."""
+    target_grp, target_uid = _unit_identity(vehicle_id, provider_hint)
+    if not target_uid:
+        return None
+    raw_target = clean_id_text(vehicle_id).lower()
+    fallback_idx = None
+
+    for idx, row in enumerate(all_rows[1:], start=2):
+        if not row:
+            continue
+        row_uid_raw = clean_id_text(row[0])
+        row_prov_raw = clean_id_text(row[1]) if len(row) >= 2 else ""
+        if row_uid_raw.lower() == raw_target:
+            return idx
+
+        row_grp, row_uid = _unit_identity(row_uid_raw, row_prov_raw)
+        if row_uid == target_uid:
+            if target_grp and row_grp and row_grp == target_grp:
+                return idx
+            if not target_grp or not row_grp:
+                fallback_idx = idx
+    return fallback_idx
+
 
 def _ensure_fuel_card_headers(ws) -> Tuple[int, int]:
     """
@@ -179,17 +210,8 @@ def update_cloud_fuel_card(
         worksheet, _ = get_or_create_fpd_sheet(service, client)
         num_col, prov_col = _ensure_fuel_card_headers(worksheet)
 
-        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
         all_rows = worksheet.get_all_values()
-        target_row_idx = None
-
-        for idx, row in enumerate(all_rows[1:], start=2):
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
-                    target_row_idx = idx
-                    break
+        target_row_idx = _find_unit_row_index(all_rows, vehicle_id)
 
         if not target_row_idx:
             return False, f"Unit '{vehicle_id}' not found in {FPD_SHEET_NAME}."
@@ -200,6 +222,7 @@ def update_cloud_fuel_card(
 
     except Exception as err:
         return False, str(err)
+
 
 def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
     """
@@ -236,10 +259,15 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
             return True, pd.DataFrame(), ""
 
         df = pd.DataFrame(data)
+        df.columns = [str(c).strip() for c in df.columns]
 
         column_map = {
-            'Unit_ID': 'vehicle_id',
-            'Unit ID': 'vehicle_id',
+            'Unit_ID': 'unit_id',
+            'Unit ID': 'unit_id',
+            'Vehicle_ID': 'vehicle_id',
+            'Vehicle ID': 'vehicle_id',
+            'Unit_Number': 'unit_number',
+            'Unit Number': 'unit_number',
             'Provider': 'provider',
             'Status': 'status',
             'Restrictions': 'restrictions',
@@ -263,17 +291,11 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
             'Fuel Card Provider': 'fuel_card_provider',
             'Unit_Type': 'unit_type',
             'Unit Type': 'unit_type',
-            'Size': 'size'
+            'Size': 'size',
         }
         df = df.rename(columns=column_map)
-        if 'vehicle_id' in df.columns and 'provider' in df.columns:
-            df['unit_id'] = df['vehicle_id'].astype(str)
-            df['vehicle_id'] = df.apply(
-                lambda r: f"{str(r['provider']).lower().replace(' ', '_').replace('-', '_')}_{str(r['unit_id'])}"
-                if '_' not in str(r['vehicle_id']) else str(r['vehicle_id']),
-                axis=1
-            )
-        # Normalize Fuel Card columns during cloud pull
+
+        # Normalize Fuel Card columns unconditionally
         for col in ("fuel_card_number", "fuel_card_provider"):
             if col in df.columns:
                 df[col] = (
@@ -285,27 +307,54 @@ def pull_fpd_master_sheet() -> tuple[bool, pd.DataFrame, str]:
                 )
             else:
                 df[col] = ""
-                # Strip accidental multi-line browser copy-paste artifacts from single-line fields
-                single_line_cols = (
-                    "unit_id", "provider", "status", "restrictions", "location",
-                    "camera_status", "make", "model", "year", "vin", "plate", "state", "size"
+
+        # Strip accidental multi-line browser copy-paste artifacts unconditionally
+        single_line_cols = (
+            "unit_id", "vehicle_id", "unit_number", "provider", "status",
+            "restrictions", "location", "camera_status", "make", "model",
+            "year", "vin", "plate", "state", "size",
+        )
+        for col in single_line_cols:
+            if col in df.columns:
+                df[col] = (
+                    df[col]
+                    .fillna("")
+                    .astype(str)
+                    .apply(lambda v: clean_id_text(next((ln.strip() for ln in v.splitlines() if ln.strip()), "")))
                 )
-                for col in single_line_cols:
-                    if col in df.columns:
-                        df[col] = (
-                            df[col]
-                            .fillna("")
-                            .astype(str)
-                            .apply(lambda v: next((ln.strip() for ln in v.splitlines() if ln.strip()), ""))
-                        )
-                if "vin" in df.columns:
-                    df["vin"] = df["vin"].str.replace(r"[^A-Za-z0-9]", "", regex=True).str.upper()
-                if "plate" in df.columns:
-                    df["plate"] = df["plate"].str.replace(r"[^A-Za-z0-9-]", "", regex=True).str.upper()
+        if "vin" in df.columns:
+            df["vin"] = df["vin"].str.replace(r"[^A-HJ-NPR-Z0-9]", "", regex=True).str.upper()
+        if "plate" in df.columns:
+            df["plate"] = df["plate"].str.replace(r"[^A-Za-z0-9-]", "", regex=True).str.upper()
+
+        # Resolve canonical (provider, unit_id, vehicle_id) on every row
+        norm_units = []
+        norm_provs = []
+        norm_vids = []
+        for _, r in df.iterrows():
+            res = resolve_unit_identifiers(
+                unit_id=str(r.get("unit_id", "") or ""),
+                vehicle_id=str(r.get("vehicle_id", "") or ""),
+                unit_number=str(r.get("unit_number", "") or ""),
+                provider=str(r.get("provider", "") or ""),
+                raw_vin=str(r.get("vin", "") or ""),
+            )
+            norm_units.append(res["unit_id"])
+            norm_provs.append(res["provider"])
+            norm_vids.append(res["vehicle_id"])
+
+        df["unit_id"] = norm_units
+        df["provider"] = norm_provs
+        df["vehicle_id"] = norm_vids
+        if "unit_number" in df.columns:
+            df = df.drop(columns=["unit_number"])
+        df = df[df["vehicle_id"].astype(str).str.strip() != ""].reset_index(drop=True)
+
         return True, df, ""
 
     except Exception as e:
         return False, pd.DataFrame(), str(e)
+
 
 def retire_unit_cloud(unit_id: str, retire_data: dict) -> tuple[bool, str]:
     """
@@ -341,25 +390,10 @@ def retire_unit_cloud(unit_id: str, retire_data: dict) -> tuple[bool, str]:
             prov_hint = str(retire_data.get('provider')).strip()
 
         all_rows = master_ws.get_all_values()
-        target_row_idx = None
-        row_values = []
-
-        for idx, row in enumerate(all_rows[1:], start=2):
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == unit_id:
-                    target_row_idx = idx
-                    row_values = row
-                    break
-
+        target_row_idx = _find_unit_row_index(all_rows, unit_id, provider_hint=prov_hint)
         if not target_row_idx:
-            cell = master_ws.find(raw_uid)
-            if cell:
-                target_row_idx = cell.row
-                row_values = master_ws.row_values(cell.row)
-            else:
-                return False, f"Unit {unit_id} not found in Google Sheet."
+            return False, f"Unit {unit_id} not found in Google Sheet."
+        row_values = all_rows[target_row_idx - 1]
 
         # 2. Open or Create FPD_Retired_Sheet with 14 Standard Headers
         retired_sheet_name = "FPD_Retired_Sheet"
@@ -436,6 +470,7 @@ def retire_unit_cloud(unit_id: str, retire_data: dict) -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
+
 def restore_unit_from_retirement(vehicle_id: str, new_return_date: str, doc_link: str = "") -> Tuple[bool, dict, str]:
     """
     Moves an auto-retired unit from FPD_Retired_Sheet back to FPD_Master_Sheet.
@@ -462,7 +497,8 @@ def restore_unit_from_retirement(vehicle_id: str, new_return_date: str, doc_link
 
         cell = ret_ws.find(vehicle_id)
         if not cell:
-            cell = ret_ws.find(vehicle_id.split('_')[-1])
+            stripped_uid = strip_provider_prefix(vehicle_id)["unit_id"] or vehicle_id
+            cell = ret_ws.find(stripped_uid)
         if not cell:
             return False, {}, f"Unit {vehicle_id} not found in FPD_Retired_Sheet."
 
@@ -511,6 +547,7 @@ def restore_unit_from_retirement(vehicle_id: str, new_return_date: str, doc_link
     except Exception as e:
         return False, {}, str(e)
 
+
 def _lookup_local_vehicle_fallback(
     vehicle_id: str, raw_uid: str, db_manager: Optional[DatabaseManager] = None
 ) -> Optional[Dict[str, Any]]:
@@ -549,17 +586,9 @@ def update_cloud_vehicle_mileage(
         service = build('drive', 'v3', credentials=creds)
         worksheet, _ = get_or_create_fpd_sheet(service, client)
 
-        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
+        _, raw_uid = parse_vehicle_id(vehicle_id)
         all_rows = worksheet.get_all_values()
-        target_row_idx = None
-
-        for idx, row in enumerate(all_rows[1:], start=2):
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
-                    target_row_idx = idx
-                    break
+        target_row_idx = _find_unit_row_index(all_rows, vehicle_id)
 
         # Self-healing: if unit is missing in cloud sheet, insert from local cache
         if not target_row_idx:
@@ -577,6 +606,7 @@ def update_cloud_vehicle_mileage(
     except Exception as e:
         return False, str(e)
 
+
 def update_cloud_return_date(vehicle_id: str, new_return_date: str) -> Tuple[bool, str]:
     """Updates the Return_Date cell for an active unit in FPD_Master_Sheet."""
     creds = get_gcp_credentials(interactive=False)
@@ -588,18 +618,16 @@ def update_cloud_return_date(vehicle_id: str, new_return_date: str) -> Tuple[boo
         service = build('drive', 'v3', credentials=creds)
         worksheet, _ = get_or_create_fpd_sheet(service, client)
 
-        unit_num = vehicle_id.split('_')[-1]
-        cell = worksheet.find(unit_num)
-        if not cell:
-            cell = worksheet.find(vehicle_id)
-        if not cell:
+        target_row_idx = _find_unit_row_index(worksheet.get_all_values(), vehicle_id)
+        if not target_row_idx:
             return False, f"Unit {vehicle_id} not found in FPD_Master_Sheet."
 
-        # Return_Date is Column 17 (Column S)
-        worksheet.update_cell(cell.row, 17, new_return_date)
+        # Return_Date is Column 17 (Column Q)
+        worksheet.update_cell(target_row_idx, 17, new_return_date)
         return True, ""
     except Exception as e:
         return False, str(e)
+
 
 def update_cloud_compliance_docs(
     vehicle_id: str,
@@ -622,17 +650,9 @@ def update_cloud_compliance_docs(
         service = build('drive', 'v3', credentials=creds)
         worksheet, _ = get_or_create_fpd_sheet(service, client)
 
-        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
+        _, raw_uid = parse_vehicle_id(vehicle_id)
         all_rows = worksheet.get_all_values()
-        target_row_idx = None
-
-        for idx, row in enumerate(all_rows[1:], start=2):
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
-                    target_row_idx = idx
-                    break
+        target_row_idx = _find_unit_row_index(all_rows, vehicle_id)
 
         # Self-healing: if unit was never written to Google Sheets, insert from local SQLite
         if not target_row_idx:
@@ -660,7 +680,8 @@ def update_cloud_compliance_docs(
         return True, ""
     except Exception as e:
         return False, str(e)
-    
+
+
 def ensure_subfolder(service: Any, folder_name: str, parent_folder_id: str) -> str:
     """
     Checks if a subfolder exists inside parent_folder_id.
@@ -693,6 +714,7 @@ def ensure_subfolder(service: Any, folder_name: str, parent_folder_id: str) -> s
 
     _FOLDER_CACHE[cache_key] = folder_id
     return folder_id
+
 
 # =====================================================================
 # --- GOOGLE SHEET PROVISIONING & ROW INSERTION FOR FPD ---
@@ -768,6 +790,7 @@ def get_or_create_fpd_sheet(service: Any, client: gspread.Client) -> Tuple[gspre
     _FOLDER_CACHE[cache_key] = sheet_id
     return worksheet, web_link
 
+
 def push_unsynced_vehicles_to_cloud(db_manager) -> Tuple[int, str]:
     """
     Scans local SQLite master_vehicles against FPD_Master_Sheet.
@@ -783,15 +806,14 @@ def push_unsynced_vehicles_to_cloud(db_manager) -> Tuple[int, str]:
         worksheet, _ = get_or_create_fpd_sheet(service, client)
 
         all_rows = worksheet.get_all_values()
-        cloud_ids = set()
+        cloud_keys = set()
         for row in all_rows[1:]:
-            if len(row) >= 2:
-                u_id = str(row[0]).strip().lower()
-                prov = str(row[1]).strip().lower().replace(' ', '_').replace('-', '_')
-                cloud_ids.add(u_id)
-                cloud_ids.add(f"{prov}_{u_id}")
-            elif len(row) >= 1:
-                cloud_ids.add(str(row[0]).strip().lower())
+            if not row:
+                continue
+            r_uid = clean_id_text(row[0])
+            r_prov = clean_id_text(row[1]) if len(row) >= 2 else ""
+            if r_uid:
+                cloud_keys.add(_unit_identity(r_uid, r_prov))
 
         local_df = db_manager.get_all_vehicles()
         if local_df.empty:
@@ -799,32 +821,37 @@ def push_unsynced_vehicles_to_cloud(db_manager) -> Tuple[int, str]:
 
         pushed_count = 0
         for _, row in local_df.iterrows():
-            v_id = str(row.get('vehicle_id', '')).strip()
-            raw_uid = str(row.get('unit_id') or v_id.split('_')[-1]).strip()
-            prov = str(row.get('provider', '')).strip()
-            clean_prov_tag = prov.lower().replace(' ', '_').replace('-', '_')
-            combined_key = f"{clean_prov_tag}_{raw_uid}".lower()
+            res = resolve_unit_identifiers(
+                unit_id=str(row.get('unit_id', '') or ''),
+                vehicle_id=str(row.get('vehicle_id', '') or ''),
+                provider=str(row.get('provider', '') or ''),
+                raw_vin=str(row.get('vin', '') or ''),
+            )
+            ident = _unit_identity(res["vehicle_id"], res["provider"])
+            if not ident[1]:
+                continue
 
-            # If unit does not exist in FPD_Master_Sheet, upload it
-            if raw_uid.lower() not in cloud_ids and v_id.lower() not in cloud_ids and combined_key not in cloud_ids:
+            if ident not in cloud_keys:
                 unit_data = row.to_dict()
-                unit_data['unit_id'] = raw_uid
+                unit_data['unit_id'] = res["unit_id"]
+                unit_data['provider'] = res["provider"]
+                unit_data['vehicle_id'] = res["vehicle_id"]
                 ok, _, err = sync_unit_to_fpd_sheet(unit_data)
                 if ok:
                     pushed_count += 1
-                    cloud_ids.add(raw_uid.lower())
-                    cloud_ids.add(combined_key)
+                    cloud_keys.add(ident)
                 else:
-                    print(f"[AUTO-PUSH ERROR] Failed to push {v_id}: {err}")
+                    print(f"[AUTO-PUSH ERROR] Failed to push {res['vehicle_id']}: {err}")
 
         return pushed_count, ""
     except Exception as e:
         return 0, str(e)
 
+
 def sync_unit_to_fpd_sheet(unit_data: Dict[Any, Any]) -> Tuple[bool, str, str]:
     """
-    Appends a new unit record to the FPD Master Google Sheet.
-    Creates the sheet and headers if they do not exist.
+    Upserts a unit record in the FPD Master Google Sheet (overwrites existing row
+    in place instead of appending duplicates). Creates the sheet and headers if missing.
     Returns: (success: bool, web_sheet_link: str, error_message: str)
     """
     creds = get_gcp_credentials(interactive=False)
@@ -835,12 +862,25 @@ def sync_unit_to_fpd_sheet(unit_data: Dict[Any, Any]) -> Tuple[bool, str, str]:
     try:
         service = build('drive', 'v3', credentials=creds)
         worksheet, sheet_url = get_or_create_fpd_sheet(service, client)
-        display_unit_id = str(unit_data.get('unit_id') or str(unit_data.get('vehicle_id', '')).split('_')[-1])
+        resolved = resolve_unit_identifiers(
+            unit_id=str(unit_data.get('unit_id', '') or ''),
+            vehicle_id=str(unit_data.get('vehicle_id', '') or ''),
+            unit_number=str(unit_data.get('unit_number', '') or ''),
+            provider=str(unit_data.get('provider', '') or ''),
+            raw_vin=str(unit_data.get('vin', '') or ''),
+        )
+        display_unit_id = resolved["unit_id"]
+        canonical_prov = resolved["provider"]
+        raw_mil = str(unit_data.get('mileage', 0) or 0).replace(',', '').split('.')[0].strip()
+        mil_val = int(raw_mil) if raw_mil.isdigit() else 0
 
-        # Build row aligned with FLEET_SHEET_HEADERS
+        card_num = clean_id_text(unit_data.get('fuel_card_number', ''))
+        card_prov = clean_id_text(unit_data.get('fuel_card_provider', ''))
+
+        # Build row aligned with FLEET_SHEET_HEADERS (A:T)
         row = [
             display_unit_id,
-            str(unit_data.get('provider', '')),
+            canonical_prov,
             str(unit_data.get('status', 'Active')),
             str(unit_data.get('restrictions', 'Clear')),
             str(unit_data.get('location', 'WNC4')),
@@ -851,22 +891,33 @@ def sync_unit_to_fpd_sheet(unit_data: Dict[Any, Any]) -> Tuple[bool, str, str]:
             str(unit_data.get('vin', '')),
             str(unit_data.get('plate', '')),
             str(unit_data.get('state', '')),
-            int(unit_data.get('mileage', 0)),
+            mil_val,
             str(unit_data.get('pave_insp', '')),
             str(unit_data.get('registration', '')),
             str(unit_data.get('insurance', '')),
             str(unit_data.get('return_date', '')),
             str(unit_data.get('size', 'L')),
-            str(unit_data.get('fuel_card_number', '')),
-            str(unit_data.get('fuel_card_provider', ''))
+            card_num,
+            card_prov,
         ]
 
         _ensure_fuel_card_headers(worksheet)
-        worksheet.append_row(row)
+        all_rows = worksheet.get_all_values()
+        existing_idx = _find_unit_row_index(all_rows, resolved["vehicle_id"], canonical_prov)
+        if existing_idx:
+            old_row = all_rows[existing_idx - 1]
+            if not row[18] and len(old_row) > 18:
+                row[18] = old_row[18]
+            if not row[19] and len(old_row) > 19:
+                row[19] = old_row[19]
+            worksheet.batch_update([{"range": f"A{existing_idx}:T{existing_idx}", "values": [row]}])
+        else:
+            worksheet.append_row(row)
         return True, sheet_url, ""
 
     except Exception as err:
         return False, "", str(err)
+
 
 def sync_service_log_to_cloud(service_data: Dict[str, Any]) -> Tuple[bool, str]:
     """
@@ -912,8 +963,11 @@ def sync_service_log_to_cloud(service_data: Dict[str, Any]) -> Tuple[bool, str]:
             ws = client.open_by_key(created['id']).sheet1
             ws.append_row(headers)
 
+        raw_vid = str(service_data.get('vehicle_id', '') or '').strip()
+        canon_vid = resolve_unit_identifiers(vehicle_id=raw_vid)["vehicle_id"] or raw_vid
+
         row = [
-            str(service_data.get('vehicle_id', '')),
+            canon_vid,
             str(service_data.get('vin', '')),
             str(service_data.get('date', '')),
             str(service_data.get('service_type', '')),
@@ -997,6 +1051,7 @@ def sync_fuel_card_log_to_cloud(log_data: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as err:
         return False, str(err)
 
+
 def _pull_sheet_records_by_name(sheet_name: str) -> Tuple[bool, list, str]:
     """Fetches all row dictionaries from a named Google Sheet inside FPD_ROOT_FOLDER_ID."""
     creds = get_gcp_credentials(interactive=False)
@@ -1032,6 +1087,7 @@ def pull_fpd_service_log() -> Tuple[bool, list, str]:
 def pull_fpd_fuel_card_log() -> Tuple[bool, list, str]:
     """Downstream sync: Pulls all fuel card incident/assignment records from FPD_Fuel_Card_Log."""
     return _pull_sheet_records_by_name("FPD_Fuel_Card_Log")
+
 
 def sync_audit_log_to_cloud(audit_data: Dict[str, Any]) -> Tuple[bool, str]:
     """Appends an immutable Old -> New audit record to FPD_Audit_Log in FPD_ROOT_FOLDER_ID."""
@@ -1092,6 +1148,7 @@ def pull_fpd_audit_log() -> Tuple[bool, list, str]:
     """Downstream sync: Pulls all audit log rows from FPD_Audit_Log."""
     return _pull_sheet_records_by_name("FPD_Audit_Log")
 
+
 def sync_parts_usage_to_cloud(usage_data: Dict[str, Any]) -> Tuple[bool, str]:
     """Appends an internal inventory deduction record to FPD_Parts_Usage_Log in FPD_ROOT_FOLDER_ID."""
     creds = get_gcp_credentials(interactive=False)
@@ -1130,10 +1187,13 @@ def sync_parts_usage_to_cloud(usage_data: Dict[str, Any]) -> Tuple[bool, str]:
             ws = client.open_by_key(created['id']).sheet1
             ws.append_row(headers)
 
+        raw_vid = str(usage_data.get('vehicle_id', '') or '').strip()
+        canon_vid = (resolve_unit_identifiers(vehicle_id=raw_vid)["vehicle_id"] or raw_vid) if raw_vid else ""
+
         row = [
             str(usage_data.get('timestamp', '')),
             str(usage_data.get('date', '')),
-            str(usage_data.get('vehicle_id', '')),
+            canon_vid,
             str(usage_data.get('item_name', '')),
             int(usage_data.get('qty_used', 0) or 0),
             float(usage_data.get('unit_cost', 0.0) or 0.0),
@@ -1151,6 +1211,122 @@ def sync_parts_usage_to_cloud(usage_data: Dict[str, Any]) -> Tuple[bool, str]:
 def pull_fpd_parts_usage_log() -> Tuple[bool, list, str]:
     """Downstream sync: Pulls all parts consumption rows from FPD_Parts_Usage_Log."""
     return _pull_sheet_records_by_name("FPD_Parts_Usage_Log")
+
+
+def _clean_sheet_str(val: Any) -> str:
+    if val is None or (isinstance(val, float) and val != val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
+
+
+def sync_inventory_item_to_cloud(item_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """Upserts a single inventory SKU row in FPD_Inventory inside FPD_ROOT_FOLDER_ID."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    item_name = _clean_sheet_str(item_data.get("item_name"))
+    old_name = _clean_sheet_str(item_data.get("old_item_name"))
+    if not item_name:
+        return False, "Item name missing."
+
+    try:
+        service = build("drive", "v3", credentials=creds)
+        sheet_name = "FPD_Inventory"
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces="drive", fields="files(id)").execute()
+        files = res.get("files", [])
+
+        headers = [
+            "Item_Name", "Category", "Quantity", "Unit_Cost",
+            "Min_Threshold", "Reorder_Link", "Notes", "Updated_At"
+        ]
+
+        if files:
+            ws = client.open_by_key(files[0]["id"]).sheet1
+            if not ws.row_values(1):
+                ws.append_row(headers)
+        else:
+            meta = {
+                "name": sheet_name,
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+                "parents": [FPD_ROOT_FOLDER_ID],
+            }
+            created = service.files().create(body=meta, fields="id").execute()
+            ws = client.open_by_key(created["id"]).sheet1
+            ws.append_row(headers)
+
+        row_vals = [
+            item_name,
+            _clean_sheet_str(item_data.get("category")) or "General",
+            int(float(item_data.get("quantity", 0) or 0)),
+            round(float(item_data.get("unit_cost", 0.0) or 0.0), 2),
+            int(float(item_data.get("min_threshold", 2) or 2)),
+            _clean_sheet_str(item_data.get("reorder_link")),
+            _clean_sheet_str(item_data.get("notes")),
+            _clean_sheet_str(item_data.get("updated_at")),
+        ]
+
+        all_rows = ws.get_all_values()
+        targets = [t.lower() for t in (old_name, item_name) if t]
+        for r_idx in range(2, len(all_rows) + 1):
+            row = all_rows[r_idx - 1]
+            if row and str(row[0]).strip().lower() in targets:
+                ws.batch_update([{"range": f"A{r_idx}:H{r_idx}", "values": [row_vals]}])
+                return True, ""
+
+        ws.append_row(row_vals)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+
+def delete_inventory_item_from_cloud(item_name: str) -> Tuple[bool, str]:
+    """Deletes matching SKU row(s) from FPD_Inventory inside FPD_ROOT_FOLDER_ID."""
+    clean_target = _clean_sheet_str(item_name).lower()
+    if not clean_target:
+        return True, ""
+
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build("drive", "v3", credentials=creds)
+        query = (
+            f"name = 'FPD_Inventory' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces="drive", fields="files(id)").execute()
+        files = res.get("files", [])
+        if not files:
+            return True, ""
+
+        ws = client.open_by_key(files[0]["id"]).sheet1
+        all_rows = ws.get_all_values()
+        for r_idx in range(len(all_rows), 1, -1):
+            row = all_rows[r_idx - 1]
+            if row and str(row[0]).strip().lower() == clean_target:
+                ws.delete_rows(r_idx)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+
+def pull_fpd_inventory() -> Tuple[bool, list, str]:
+    """Downstream sync: Pulls authoritative SKU rows from FPD_Inventory."""
+    return _pull_sheet_records_by_name("FPD_Inventory")
+
 
 def update_cloud_vehicle_field(vehicle_id: str, field_name: str, new_value: Any) -> Tuple[bool, str]:
     """Updates a single field cell for vehicle_id in MasterSheet (used by Admin Revert)."""
@@ -1172,20 +1348,16 @@ def update_cloud_vehicle_field(vehicle_id: str, field_name: str, new_value: Any)
             return False, f"Column '{field_name}' not found in {FPD_SHEET_NAME}."
 
         target_col = norm_headers.index(target_norm) + 1
-        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
         all_rows = ws.get_all_values()
-
-        for r_idx, row in enumerate(all_rows[1:], start=2):
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
-                    ws.update_cell(r_idx, target_col, "" if new_value is None else str(new_value))
-                    return True, ""
+        r_idx = _find_unit_row_index(all_rows, vehicle_id)
+        if r_idx:
+            ws.update_cell(r_idx, target_col, "" if new_value is None else str(new_value))
+            return True, ""
 
         return False, f"Vehicle '{vehicle_id}' not found in {FPD_SHEET_NAME}."
     except Exception as err:
         return False, str(err)
+
 
 def delete_unit_from_fpd_sheet(vehicle_id: str) -> Tuple[bool, str]:
     """Deletes a mistakenly added unit row from MasterSheet (used when reverting ADD_UNIT)."""
@@ -1197,17 +1369,11 @@ def delete_unit_from_fpd_sheet(vehicle_id: str) -> Tuple[bool, str]:
     try:
         service = build('drive', 'v3', credentials=creds)
         ws, _ = get_or_create_fpd_sheet(service, client)
-        prov_hint, raw_uid = parse_vehicle_id(vehicle_id)
         all_rows = ws.get_all_values()
-
-        for r_idx in range(len(all_rows), 1, -1):
-            row = all_rows[r_idx - 1]
-            if len(row) >= 2:
-                row_uid = str(row[0]).strip()
-                row_prov = str(row[1]).strip()
-                if (row_uid == raw_uid and (not prov_hint or row_prov.lower() == prov_hint.lower())) or row_uid == vehicle_id:
-                    ws.delete_rows(r_idx)
-                    return True, ""
+        r_idx = _find_unit_row_index(all_rows, vehicle_id)
+        if r_idx:
+            ws.delete_rows(r_idx)
+            return True, ""
 
         return False, f"Vehicle '{vehicle_id}' not found in {FPD_SHEET_NAME}."
     except Exception as err:
@@ -1240,13 +1406,14 @@ def delete_service_log_from_cloud(vehicle_id: str, svc_summary: str) -> Tuple[bo
 
         ws = client.open_by_key(files[0]['id']).sheet1
         all_rows = ws.get_all_values()
+        target_vid = (resolve_unit_identifiers(vehicle_id=vehicle_id)["vehicle_id"] or vehicle_id).lower()
         for r_idx in range(len(all_rows), 1, -1):
             row = all_rows[r_idx - 1]
             if len(row) >= 6:
-                r_vid = str(row[0]).strip()
+                r_vid = (resolve_unit_identifiers(vehicle_id=str(row[0]).strip())["vehicle_id"] or str(row[0]).strip()).lower()
                 r_type = str(row[3]).strip()
                 r_vend = str(row[5]).strip()
-                if r_vid == vehicle_id and r_type == svc_type and (not vendor_val or r_vend == vendor_val):
+                if r_vid == target_vid and r_type == svc_type and (not vendor_val or r_vend == vendor_val):
                     ws.delete_rows(r_idx)
                     return True, ""
 
@@ -1254,9 +1421,10 @@ def delete_service_log_from_cloud(vehicle_id: str, svc_summary: str) -> Tuple[bo
     except Exception as err:
         return False, str(err)
 
+
 def upload_file_to_drive_sync(
-    local_filepath: str, 
-    drive_filename: str, 
+    local_filepath: str,
+    drive_filename: str,
     subfolder_name: Optional[str] = None
 ) -> Tuple[bool, str, str]:
     """
@@ -1281,11 +1449,6 @@ def upload_file_to_drive_sync(
             target_parent_id = ensure_subfolder(service, subfolder_name, FPD_ROOT_FOLDER_ID)
         else:
             target_parent_id = FPD_ROOT_FOLDER_ID
-
-        file_metadata = {
-            'name': drive_filename,
-            'parents': [target_parent_id]
-        }
 
         ext = Path(local_filepath).suffix.lower()
         mime = 'application/pdf' if ext == '.pdf' else 'application/octet-stream'
@@ -1325,9 +1488,10 @@ def upload_file_to_drive_sync(
     except Exception as err:
         return False, "", str(err)
 
+
 def upload_unit_file_to_drive_sync(
-    local_filepath: str, 
-    drive_filename: str, 
+    local_filepath: str,
+    drive_filename: str,
     vehicle_id: str,
     sub_category: Optional[str] = "Compliance"
 ) -> Tuple[bool, str, str]:
@@ -1444,7 +1608,7 @@ class UpdateCheckWorker(QThread):
     def run(self) -> None:
         try:
             req = urllib.request.Request(
-                GITHUB_LATEST_RELEASE_URL, 
+                GITHUB_LATEST_RELEASE_URL,
                 headers={"User-Agent": "FleetPortalDesktop-Updater"}
             )
             with urllib.request.urlopen(req, timeout=5) as response:
@@ -1474,6 +1638,7 @@ class UpdateCheckWorker(QThread):
         except Exception as err:
             self.check_finished.emit(False, f"Update check failed: {str(err)}")
 
+
 class SyncWorker(QThread):
     sync_finished = Signal(bool, str)
     vehicles_loaded = Signal(int)
@@ -1498,7 +1663,7 @@ class SyncWorker(QThread):
             # 1. Push any offline-created local vehicles upstream first
             push_unsynced_vehicles_to_cloud(self.db)
 
-            # 1b. Flush any pending offline fuel card or mileage updates upstream
+            # 1b. Flush any pending offline fuel card, mileage, audit, or inventory updates upstream
             for m in self.db.get_pending_mutations():
                 m_id = m['id']
                 a_type = m['action_type']
@@ -1527,6 +1692,14 @@ class SyncWorker(QThread):
                     ok, _ = sync_parts_usage_to_cloud(payload)
                     if ok:
                         self.db.mark_mutation_synced(m_id)
+                elif a_type == "SYNC_INVENTORY":
+                    ok, _ = sync_inventory_item_to_cloud(payload)
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
+                elif a_type == "DELETE_INVENTORY":
+                    ok, _ = delete_inventory_item_from_cloud(payload.get("item_name", ""))
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
 
             # 2. Pull authoritative cloud fleet
             success, cloud_df, err = pull_fpd_master_sheet()
@@ -1542,7 +1715,7 @@ class SyncWorker(QThread):
                     self.db.replace_all_vehicles(cloud_df)
                     self.vehicles_loaded.emit(len(cloud_df))
 
-                # 3. Hydrate missing service, fuel card & audit logs for multi-machine parity
+                # 3. Hydrate missing service, fuel card, audit, parts usage, and inventory records
                 svc_ok, svc_records, svc_err = pull_fpd_service_log()
                 if svc_ok and svc_records:
                     added_svc = self.db.hydrate_service_logs_from_cloud(svc_records)
@@ -1574,6 +1747,31 @@ class SyncWorker(QThread):
                         print(f"[STARTUP SYNC] Hydrated {added_parts} parts usage record(s) from FPD_Parts_Usage_Log.")
                 elif not parts_ok:
                     print(f"[STARTUP SYNC WARNING] Parts usage log pull skipped: {parts_err}")
+
+                inv_ok, inv_records, inv_err = pull_fpd_inventory()
+                if inv_ok:
+                    if not inv_records and self.db.get_meta("inventory_cloud_seeded", "") != "1":
+                        local_inv = self.db.get_inventory()
+                        if not local_inv.empty:
+                            seeded = 0
+                            for _, r in local_inv.iterrows():
+                                ok_seed, _ = sync_inventory_item_to_cloud(r.to_dict())
+                                if ok_seed:
+                                    seeded += 1
+                            if seeded:
+                                self.db.set_meta("inventory_cloud_seeded", "1")
+                                print(f"[STARTUP SYNC] Seeded {seeded} SKU(s) into FPD_Inventory.")
+                    else:
+                        if inv_records:
+                            self.db.set_meta("inventory_cloud_seeded", "1")
+                        added_inv, updated_inv, removed_inv = self.db.hydrate_inventory_from_cloud(inv_records)
+                        if added_inv or updated_inv or removed_inv:
+                            print(
+                                f"[STARTUP SYNC] FPD_Inventory synced "
+                                f"(+{added_inv} new, ~{updated_inv} updated, -{removed_inv} removed)."
+                            )
+                else:
+                    print(f"[STARTUP SYNC WARNING] Inventory pull skipped: {inv_err}")
 
                 self.sync_finished.emit(True, "Cloud Sync: Up to Date")
             else:
@@ -1635,6 +1833,10 @@ class PushWorker(QThread):
                     ok, _ = sync_audit_log_to_cloud(payload)
                 elif a_type == "LOG_PARTS_USAGE":
                     ok, _ = sync_parts_usage_to_cloud(payload)
+                elif a_type == "SYNC_INVENTORY":
+                    ok, _ = sync_inventory_item_to_cloud(payload)
+                elif a_type == "DELETE_INVENTORY":
+                    ok, _ = delete_inventory_item_from_cloud(payload.get("item_name", ""))
                 else:
                     ok = True
 

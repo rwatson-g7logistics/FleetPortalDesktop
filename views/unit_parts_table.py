@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from utils.platform_helper import get_default_font_family
+from utils.unit_id_helper import build_lookup_keys
 
 if TYPE_CHECKING:
     from db_manager import DatabaseManager
@@ -29,12 +30,19 @@ def _safe_float(val: Any) -> float:
         return 0.0
 
 
-def _vehicle_id_keys(vehicle_id: str) -> tuple:
-    """Returns deduplicated exact-match keys (compound slug, raw suffix, zero-stripped suffix)."""
-    clean_vid = str(vehicle_id or "").strip()
-    raw_uid = clean_vid.split("_")[-1] if "_" in clean_vid else clean_vid
-    stripped_uid = raw_uid.lstrip("0") or raw_uid
-    return tuple(dict.fromkeys([clean_vid, raw_uid, stripped_uid]))
+def _vehicle_id_keys(vehicle_id: str, unit_id: str = "", provider: str = "") -> tuple:
+    """
+    Returns deduplicated lowercase lookup keys covering legacy, hyphenated,
+    spaced, and provider-aliased IDs (e.g., 'amzn_101', 'amazon_101', 'amzn-101', '101').
+    """
+    if not str(vehicle_id or "").strip() and not str(unit_id or "").strip():
+        return ()
+    return build_lookup_keys(
+        vehicle_id=str(vehicle_id or "").strip(),
+        unit_id=str(unit_id or "").strip(),
+        provider=str(provider or "").strip(),
+        include_bare_unit=True,
+    )
 
 
 def get_unit_spend_totals(db_manager: DatabaseManager, vehicle_id: str) -> Dict[str, Any]:
@@ -47,9 +55,19 @@ def get_unit_spend_totals(db_manager: DatabaseManager, vehicle_id: str) -> Dict[
     parts_spend = 0.0
     parts_rows: List[Dict[str, Any]] = []
 
+    if not keys:
+        return {
+            "shop_spend": 0.0,
+            "parts_spend": 0.0,
+            "total_spend": 0.0,
+            "service_count": 0,
+            "parts_count": 0,
+            "parts_rows": [],
+        }
+
     with db_manager.get_connection() as conn:
         svc_rows = conn.execute(
-            f"SELECT cost FROM service_logs WHERE vehicle_id IN ({placeholders})",
+            f"SELECT cost FROM service_logs WHERE LOWER(vehicle_id) IN ({placeholders})",
             keys,
         ).fetchall()
         service_count = len(svc_rows)
@@ -60,7 +78,7 @@ def get_unit_spend_totals(db_manager: DatabaseManager, vehicle_id: str) -> Dict[
             SELECT date, item_name, qty_used, unit_cost, total_cost,
                    source_type, invoice_num, notes
             FROM inventory_usage_logs
-            WHERE vehicle_id IN ({placeholders})
+            WHERE LOWER(vehicle_id) IN ({placeholders})
             ORDER BY date DESC, id DESC
             """,
             keys,

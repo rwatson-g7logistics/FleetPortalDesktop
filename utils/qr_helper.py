@@ -4,14 +4,13 @@ FleetPortalDesktop/utils/qr_helper.py
 Unified QR Code Engine and Dialog for G7 Fleet Portal Desktop.
 Uses direct QPainter vector rendering on US Letter (4 columns x 6 rows,
 24 badges per page, 1.75" x 1.60" each) for consistent macOS/Windows scaling,
-Google Drive cloud sync, and the interactive QR Generator modal.
+provider-stripped unit display labels, Google Drive cloud sync, and the
+interactive QR Generator modal.
 """
 
 from __future__ import annotations
 
 import os
-import re
-from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import qrcode
@@ -21,14 +20,15 @@ from PySide6.QtCore import Qt, QMarginsF, QRectF
 from PySide6.QtGui import QColor, QFont, QPageLayout, QPageSize, QPainter, QPen
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
-    QLabel, QLineEdit, QTextEdit, QPushButton, QTableWidget,
-    QTableWidgetItem, QHeaderView, QMessageBox
+    QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from cloud_sync import upload_file_to_drive_sync
 from config import SUBFOLDER_QR_CODES
-from utils.platform_helper import get_default_font_family, get_app_data_directory
+from utils.platform_helper import get_app_data_directory, get_default_font_family
+from utils.unit_id_helper import clean_vin_value, strip_provider_prefix
 
 if TYPE_CHECKING:
     from db_manager import DatabaseManager
@@ -51,12 +51,10 @@ QR_SIZE_IN = 1.00
 
 def clean_vin(raw_vin: str) -> str:
     """
-    Strips whitespace, control characters, newlines, and non-standard
-    symbols to avoid ghost characters in the QR payload.
+    Strips whitespace, control characters, newlines, invisible Unicode,
+    and non-standard symbols to avoid ghost characters in the QR payload.
     """
-    if not raw_vin:
-        return ""
-    return re.sub(r'[^A-HJ-NPR-Z0-9]', '', str(raw_vin).upper())
+    return clean_vin_value(raw_vin)
 
 
 def _draw_qr_badge(
@@ -135,9 +133,10 @@ def export_grid_to_pdf(
     """
     valid_items: List[Tuple[str, str]] = []
     for item in items:
-        raw_uid = str(item.get('vehicle_id', '') or item.get('unit_id', '')).strip()
-        display_uid = raw_uid.split('_')[-1] or "UNIT"
-        vin = clean_vin(item.get('vin', ''))
+        raw_uid = str(item.get("unit_number") or item.get("unit_id") or item.get("vehicle_id", "")).strip()
+        prov = str(item.get("provider", "")).strip()
+        display_uid = strip_provider_prefix(raw_uid, known_provider=prov)["unit_id"] or raw_uid or "UNIT"
+        vin = clean_vin(item.get("vin", ""))
         if vin:
             valid_items.append((display_uid, vin))
 
@@ -337,22 +336,26 @@ class QRGeneratorDialog(QDialog):
             return
 
         def sort_key(row):
-            uid = str(row.get('unit_id') or str(row.get('vehicle_id', '')).split('_')[-1])
+            raw = str(row.get("unit_number") or row.get("unit_id") or row.get("vehicle_id", ""))
+            uid = strip_provider_prefix(raw, str(row.get("provider", "")))["unit_id"]
             return int(uid) if uid.isdigit() else 999999
 
-        records = df.to_dict('records')
+        records = df.to_dict("records")
         records.sort(key=sort_key)
 
         self.tbl_units.setRowCount(len(records))
         for row_idx, row in enumerate(records):
-            vid = str(row.get('unit_id') or str(row.get('vehicle_id', '')).split('_')[-1])
-            vin = clean_vin(str(row.get('vin', '')))
+            prov = str(row.get("provider", "")).strip()
+            raw = str(row.get("unit_number") or row.get("unit_id") or row.get("vehicle_id", ""))
+            vid = strip_provider_prefix(raw, known_provider=prov)["unit_id"] or raw
+            vin = clean_vin(str(row.get("vin", "")))
 
             item_chk = QTableWidgetItem()
             item_chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
             item_chk.setCheckState(Qt.CheckState.Checked)
 
             item_vid = QTableWidgetItem(vid)
+            item_vid.setData(Qt.ItemDataRole.UserRole, prov)
             item_vin = QTableWidgetItem(vin)
 
             self.tbl_units.setItem(row_idx, 0, item_chk)
@@ -375,9 +378,10 @@ class QRGeneratorDialog(QDialog):
                 item_vin = self.tbl_units.item(r, 2)
                 if item_vid and item_vin:
                     vid = item_vid.text().strip()
+                    prov = str(item_vid.data(Qt.ItemDataRole.UserRole) or "")
                     vin = item_vin.text().strip()
                     if vin:
-                        selected_items.append({"vehicle_id": vid, "vin": vin})
+                        selected_items.append({"vehicle_id": vid, "unit_id": vid, "provider": prov, "vin": vin})
 
         if not selected_items:
             QMessageBox.warning(self, "No Units Selected", "Select at least one unit.")
@@ -418,13 +422,14 @@ class QRGeneratorDialog(QDialog):
         tab_layout.addWidget(btn_single_gen)
 
     def generate_single(self) -> None:
-        vid = self.txt_single_vid.text().strip()
+        raw_vid = self.txt_single_vid.text().strip()
+        vid = strip_provider_prefix(raw_vid)["unit_id"] or raw_vid
         vin = clean_vin(self.txt_single_vin.text().strip())
         if not vid or not vin:
             QMessageBox.warning(self, "Validation Error", "Unit ID and VIN are required.")
             return
 
-        export_grid_to_pdf([{"vehicle_id": vid, "vin": vin}], f"QR_Label_{vid}.pdf", parent_widget=self)
+        export_grid_to_pdf([{"vehicle_id": vid, "unit_id": vid, "vin": vin}], f"QR_Label_{vid}.pdf", parent_widget=self)
 
     def init_custom_tab(self) -> None:
         tab_layout = QVBoxLayout(self.tab_custom)
@@ -433,7 +438,7 @@ class QRGeneratorDialog(QDialog):
 
         tab_layout.addWidget(QLabel("Paste raw VINs or 'UnitID, VIN' rows (one per line):"))
         self.txt_custom_input = QTextEdit()
-        self.txt_custom_input.setPlaceholderText("VAN-101, 1FTNE2EW0KDC...\nVAN-102, 1FTNE2EW1KDC...\n1FTNE2EW2KDC...")
+        self.txt_custom_input.setPlaceholderText("AMZN_101, 1FTNE2EW0KDC...\nKB-102, 1FTNE2EW1KDC...\n1FTNE2EW2KDC...")
         self.txt_custom_input.setStyleSheet(
             "background-color: #181825; color: #CDD6F4; border: 1px solid #313244; border-radius: 5px;"
         )
@@ -457,14 +462,15 @@ class QRGeneratorDialog(QDialog):
 
             if "," in line:
                 parts = line.split(",", 1)
-                vid = parts[0].strip()
+                raw_vid = parts[0].strip()
+                vid = strip_provider_prefix(raw_vid)["unit_id"] or raw_vid
                 vin = clean_vin(parts[1].strip())
             else:
                 vid = f"Unit-{idx}"
                 vin = clean_vin(line)
 
             if vin:
-                items.append({"vehicle_id": vid, "vin": vin})
+                items.append({"vehicle_id": vid, "unit_id": vid, "vin": vin})
 
         if not items:
             QMessageBox.warning(self, "Empty Input", "No valid VINs could be parsed.")

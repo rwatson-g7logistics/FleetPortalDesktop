@@ -27,7 +27,7 @@ from views.unit_service_view import UnitServiceView
 from views.service_view import ServiceFormView
 from views.cost_center import CostCenterView
 from views.document_center import DocumentCenterView
-
+from views.csv_import_dialog import CSVImportDialog
 
 
 class FleetPortalApp(QMainWindow):
@@ -141,6 +141,27 @@ class FleetPortalApp(QMainWindow):
         """)
         self.btn_backups.clicked.connect(self.open_backup_inspector)
         sidebar_layout.addWidget(self.btn_backups)
+
+        self.btn_csv_import = QPushButton("📥 Import CSV / Learn")
+        self.btn_csv_import.setFixedHeight(42)
+        self.btn_csv_import.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
+        self.btn_csv_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_csv_import.setStyleSheet("""
+            QPushButton {
+                background-color: #1E1E2E;
+                color: #A6E3A1;
+                border: 1px solid #45475A;
+                border-radius: 6px;
+                text-align: left;
+                padding-left: 12px;
+            }
+            QPushButton:hover {
+                background-color: #313244;
+                border: 1px solid #A6E3A1;
+            }
+        """)
+        self.btn_csv_import.clicked.connect(self.open_csv_importer)
+        sidebar_layout.addWidget(self.btn_csv_import)
 
         sidebar_layout.addStretch()
 
@@ -262,6 +283,23 @@ class FleetPortalApp(QMainWindow):
         self.cost_center_view.refresh_data()
         self.inventory_view.refresh_data()
 
+    def open_csv_importer(self) -> None:
+        """Opens the legacy CSV Importer & Keyword Learner modal."""
+        did_import = False
+
+        def _mark_imported(_ds: str) -> None:
+            nonlocal did_import
+            did_import = True
+
+        dlg = CSVImportDialog(self.db, parent=self)
+        dlg.import_completed.connect(_mark_imported)
+        dlg.exec()
+        if did_import:
+            self.fleet_view.refresh_data()
+            self.cost_center_view.refresh_data()
+            self.inventory_view.refresh_data()
+            self.trigger_upstream_push()
+
     def check_login_audit_digest(self) -> None:
         """Pops up 100% of changes recorded since this machine's last session."""
         if getattr(self, "_login_digest_shown", False):
@@ -382,7 +420,7 @@ class FleetPortalApp(QMainWindow):
         """Callback when initial cache verification completes."""
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
-        
+
         # Bind status strictly to verified credential validity, not mere file existence
         if success:
             self.lbl_status.setText(message)
@@ -425,6 +463,7 @@ class FleetPortalApp(QMainWindow):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.lbl_status.setText(message)
+
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

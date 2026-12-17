@@ -13,7 +13,7 @@ import os
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List
 
-from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
@@ -30,6 +30,7 @@ from utils.platform_helper import get_app_data_directory, get_default_font_famil
 from utils.profile_card_builder import build_specs_card, build_telemetry_card
 from utils.qr_helper import clean_vin, export_grid_to_pdf
 from utils.spell_checker import SpellCheckTextEdit
+from utils.unit_id_helper import build_lookup_keys, strip_provider_prefix
 from views.maintenance_table import MaintenanceHistoryWidget
 from views.unit_parts_table import UnitPartsHistoryWidget, get_unit_spend_totals
 
@@ -58,8 +59,9 @@ class RetireUnitDialog(QDialog):
         layout.setSpacing(14)
 
         uid = str(self.v_data.get("vehicle_id", ""))
-        display_num = str(self.v_data.get("unit_id") or uid.split("_")[-1])
         prov = str(self.v_data.get("provider", "N/A"))
+        raw_id_src = str(self.v_data.get("unit_number") or self.v_data.get("unit_id") or uid)
+        display_num = strip_provider_prefix(raw_id_src, known_provider=prov)["unit_id"] or uid
         spec = f"{self.v_data.get('make', '')} {self.v_data.get('model', '')}".strip() or "N/A"
         vin = str(self.v_data.get("vin", "N/A"))
 
@@ -80,7 +82,7 @@ class RetireUnitDialog(QDialog):
         self.txt_date = DatePickerEdit(placeholder="YYYY-MM-DD", date_format="yyyy-MM-dd", default_today=True)
 
         # 2. Final Recorded Mileage
-        raw_mil = str(self.v_data.get("mileage", 0)).replace(",", "").split(".")[0]
+        raw_mil = str(self.v_data.get("mileage", 0) or 0).replace(",", "").split(".")[0]
         cur_mil = int(raw_mil) if raw_mil.isdigit() else 0
         self.spin_final_mileage = QSpinBox()
         self.spin_final_mileage.setRange(0, 1000000)
@@ -218,7 +220,9 @@ class RetireUnitDialog(QDialog):
             return
 
         uid = str(self.v_data.get("vehicle_id", ""))
-        raw_uid = str(self.v_data.get("unit_id") or uid.split("_")[-1])
+        prov = str(self.v_data.get("provider", ""))
+        raw_id_src = str(self.v_data.get("unit_number") or self.v_data.get("unit_id") or uid)
+        raw_uid = strip_provider_prefix(raw_id_src, known_provider=prov)["unit_id"] or uid
         pave_cloud_link = ""
 
         if self.pave_source_path:
@@ -248,7 +252,7 @@ class RetireUnitDialog(QDialog):
         self.retire_payload = {
             "vehicle_id": uid,
             "unit_id": raw_uid,
-            "provider": self.v_data.get("provider", ""),
+            "provider": prov,
             "make": self.v_data.get("make", ""),
             "model": self.v_data.get("model", ""),
             "year": self.v_data.get("year", ""),
@@ -288,23 +292,36 @@ class VehicleProfileView(QWidget):
         with self.db.get_connection() as conn:
             cursor = conn.cursor()
 
-            clean_num = self.vehicle_id.split("_")[-1].lstrip("0") or self.vehicle_id
-            cursor.execute("""
-                SELECT * FROM master_vehicles
-                WHERE vehicle_id = ?
-                   OR vehicle_id = ?
-                   OR vehicle_id LIKE ?
-            """, (self.vehicle_id, clean_num, f"%_{clean_num}"))
-            row = cursor.fetchone()
+            stripped = strip_provider_prefix(self.vehicle_id)["unit_id"] or self.vehicle_id
+            clean_num = stripped.lstrip("0") or stripped
+            lookup_keys = build_lookup_keys(vehicle_id=self.vehicle_id, include_bare_unit=True)
+            placeholders = ", ".join("?" for _ in lookup_keys)
+
+            row = cursor.execute(
+                "SELECT * FROM master_vehicles WHERE LOWER(vehicle_id) = LOWER(?)",
+                (self.vehicle_id,),
+            ).fetchone()
+            if not row and lookup_keys:
+                row = cursor.execute(
+                    f"SELECT * FROM master_vehicles WHERE LOWER(vehicle_id) IN ({placeholders}) OR LOWER(unit_id) = LOWER(?) LIMIT 1",
+                    (*lookup_keys, stripped),
+                ).fetchone()
+            if not row and clean_num:
+                row = cursor.execute(
+                    "SELECT * FROM master_vehicles WHERE vehicle_id LIKE ? LIMIT 1",
+                    (f"%_{clean_num}",),
+                ).fetchone()
 
             if row:
                 self.vehicle_data = dict(row)
             else:
                 df = self.db.get_all_vehicles()
-                match = df[
-                    (df["vehicle_id"].astype(str) == self.vehicle_id) |
-                    (df["vehicle_id"].astype(str).str.endswith(f"_{clean_num}"))
-                ]
+                match = df.iloc[0:0]
+                if not df.empty:
+                    match = df[
+                        (df["vehicle_id"].astype(str) == self.vehicle_id) |
+                        (df["vehicle_id"].astype(str).str.endswith(f"_{clean_num}"))
+                    ]
                 if not match.empty:
                     self.vehicle_data = {str(k): v for k, v in match.iloc[0].items()}
                 else:
@@ -316,13 +333,19 @@ class VehicleProfileView(QWidget):
                         "status": "Active",
                     }
 
-            cursor.execute("""
-                SELECT date, service_type, mileage, vendor, cost
-                FROM service_logs
-                WHERE vehicle_id = ? OR vehicle_id = ?
-                ORDER BY id DESC LIMIT 20
-            """, (self.vehicle_id, clean_num))
-            self.service_history = [dict(r) for r in cursor.fetchall()]
+            if lookup_keys:
+                cursor.execute(
+                    f"""
+                    SELECT date, service_type, mileage, vendor, cost
+                    FROM service_logs
+                    WHERE LOWER(vehicle_id) IN ({placeholders})
+                    ORDER BY id DESC LIMIT 20
+                    """,
+                    lookup_keys,
+                )
+                self.service_history = [dict(r) for r in cursor.fetchall()]
+            else:
+                self.service_history = []
 
         self.unit_spend = get_unit_spend_totals(self.db, self.vehicle_id)
 
@@ -344,8 +367,13 @@ class VehicleProfileView(QWidget):
 
         header_layout.addSpacing(14)
 
-        display_num = str(self.vehicle_data.get("unit_id") or self.vehicle_id.split("_")[-1])
         prov = str(self.vehicle_data.get("provider", "Fleet"))
+        raw_id_src = str(
+            self.vehicle_data.get("unit_number")
+            or self.vehicle_data.get("unit_id")
+            or self.vehicle_id
+        )
+        display_num = strip_provider_prefix(raw_id_src, known_provider=prov)["unit_id"] or self.vehicle_id
         lbl_title = QLabel(f"Unit Profile: {display_num}")
         lbl_title.setFont(QFont(get_default_font_family(), 18, QFont.Weight.Bold))
         lbl_title.setStyleSheet("color: #CDD6F4;")
@@ -495,13 +523,23 @@ class VehicleProfileView(QWidget):
     def print_single_qr(self) -> None:
         """Generates and exports an isolated QR label for this specific vehicle."""
         vin = clean_vin(str(self.vehicle_data.get("vin", "")))
-        uid = str(self.vehicle_data.get("unit_id") or self.vehicle_id.split("_")[-1])
+        prov = str(self.vehicle_data.get("provider", ""))
+        raw_id_src = str(
+            self.vehicle_data.get("unit_number")
+            or self.vehicle_data.get("unit_id")
+            or self.vehicle_id
+        )
+        uid = strip_provider_prefix(raw_id_src, known_provider=prov)["unit_id"] or self.vehicle_id
         if not vin:
             QMessageBox.warning(self, "QR Generation", "No valid VIN on record for this unit.")
             return
 
         filename = f"QR_Label_{uid}.pdf"
-        export_grid_to_pdf([{"vehicle_id": uid, "vin": vin}], filename, parent_widget=self)
+        export_grid_to_pdf(
+            [{"vehicle_id": uid, "unit_id": uid, "provider": prov, "vin": vin}],
+            filename,
+            parent_widget=self,
+        )
 
     def handle_retire_unit(self) -> None:
         """Executes the retirement flow and returns to the fleet grid."""

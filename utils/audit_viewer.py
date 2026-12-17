@@ -571,12 +571,13 @@ class AuditViewerDialog(QDialog):
                 record_audit_event(self.db, "", target, "quantity", new_val, restored_qty, action_type="REVERT")
                 cloud_ok = True
             elif fld == "inventory_item" and old_val:
-                m = re.match(r"^(.*?)\s*\(Qty:\s*(\d+)(?:,\s*Min:\s*(\d+))?\)$", old_val)
+                m = re.match(r"^(.*?)\s*\(Qty:\s*(\d+)(?:,\s*Min:\s*(\d+))?(?:,\s*Cost:\s*\$?([\d.]+))?\)$", old_val)
                 if m:
                     orig_name = m.group(1).strip()
                     orig_qty = int(m.group(2))
                     orig_min = int(m.group(3)) if m.group(3) else 2
-                    self.db.restore_inventory_item(orig_name, orig_qty, min_threshold=orig_min)
+                    orig_cost = float(m.group(4)) if m.group(4) else 0.0
+                    self.db.restore_inventory_item(orig_name, orig_qty, min_threshold=orig_min, unit_cost=orig_cost)
                     record_audit_event(self.db, "", target, "inventory_item", new_val, old_val, action_type="REVERT")
                     cloud_ok = True
                 else:

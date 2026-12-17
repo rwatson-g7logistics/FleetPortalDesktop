@@ -1092,6 +1092,66 @@ def pull_fpd_audit_log() -> Tuple[bool, list, str]:
     """Downstream sync: Pulls all audit log rows from FPD_Audit_Log."""
     return _pull_sheet_records_by_name("FPD_Audit_Log")
 
+def sync_parts_usage_to_cloud(usage_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """Appends an internal inventory deduction record to FPD_Parts_Usage_Log in FPD_ROOT_FOLDER_ID."""
+    creds = get_gcp_credentials(interactive=False)
+    client = get_gspread_client()
+    if not creds or not client:
+        return False, "Authentication missing."
+
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        sheet_name = "FPD_Parts_Usage_Log"
+        query = (
+            f"name = '{sheet_name}' and "
+            f"'{FPD_ROOT_FOLDER_ID}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
+            f"trashed = false"
+        )
+        res = service.files().list(q=query, spaces='drive', fields='files(id)').execute()
+        files = res.get('files', [])
+
+        headers = [
+            "Timestamp", "Date", "Vehicle_ID", "Item_Name", "Qty_Used",
+            "Unit_Cost", "Total_Cost", "Source_Type", "Invoice_Num", "Notes"
+        ]
+
+        if files:
+            ws = client.open_by_key(files[0]['id']).sheet1
+            if not ws.row_values(1):
+                ws.append_row(headers)
+        else:
+            meta = {
+                'name': sheet_name,
+                'mimeType': 'application/vnd.google-apps.spreadsheet',
+                'parents': [FPD_ROOT_FOLDER_ID]
+            }
+            created = service.files().create(body=meta, fields='id').execute()
+            ws = client.open_by_key(created['id']).sheet1
+            ws.append_row(headers)
+
+        row = [
+            str(usage_data.get('timestamp', '')),
+            str(usage_data.get('date', '')),
+            str(usage_data.get('vehicle_id', '')),
+            str(usage_data.get('item_name', '')),
+            int(usage_data.get('qty_used', 0) or 0),
+            float(usage_data.get('unit_cost', 0.0) or 0.0),
+            float(usage_data.get('total_cost', 0.0) or 0.0),
+            str(usage_data.get('source_type', 'Service Deduction')),
+            str(usage_data.get('invoice_num', '')),
+            str(usage_data.get('notes', '')),
+        ]
+        ws.append_row(row)
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+
+
+def pull_fpd_parts_usage_log() -> Tuple[bool, list, str]:
+    """Downstream sync: Pulls all parts consumption rows from FPD_Parts_Usage_Log."""
+    return _pull_sheet_records_by_name("FPD_Parts_Usage_Log")
+
 def update_cloud_vehicle_field(vehicle_id: str, field_name: str, new_value: Any) -> Tuple[bool, str]:
     """Updates a single field cell for vehicle_id in MasterSheet (used by Admin Revert)."""
     creds = get_gcp_credentials(interactive=False)
@@ -1463,6 +1523,10 @@ class SyncWorker(QThread):
                     ok, _ = sync_audit_log_to_cloud(payload)
                     if ok:
                         self.db.mark_mutation_synced(m_id)
+                elif a_type == "LOG_PARTS_USAGE":
+                    ok, _ = sync_parts_usage_to_cloud(payload)
+                    if ok:
+                        self.db.mark_mutation_synced(m_id)
 
             # 2. Pull authoritative cloud fleet
             success, cloud_df, err = pull_fpd_master_sheet()
@@ -1502,6 +1566,14 @@ class SyncWorker(QThread):
                         print(f"[STARTUP SYNC] Hydrated {added_aud} audit record(s) from FPD_Audit_Log.")
                 elif not aud_ok:
                     print(f"[STARTUP SYNC WARNING] Audit log pull skipped: {aud_err}")
+
+                parts_ok, parts_records, parts_err = pull_fpd_parts_usage_log()
+                if parts_ok and parts_records:
+                    added_parts = self.db.hydrate_parts_usage_logs_from_cloud(parts_records)
+                    if added_parts:
+                        print(f"[STARTUP SYNC] Hydrated {added_parts} parts usage record(s) from FPD_Parts_Usage_Log.")
+                elif not parts_ok:
+                    print(f"[STARTUP SYNC WARNING] Parts usage log pull skipped: {parts_err}")
 
                 self.sync_finished.emit(True, "Cloud Sync: Up to Date")
             else:
@@ -1561,6 +1633,8 @@ class PushWorker(QThread):
                     ok = ok_card and ok_log
                 elif a_type == "AUDIT_LOG":
                     ok, _ = sync_audit_log_to_cloud(payload)
+                elif a_type == "LOG_PARTS_USAGE":
+                    ok, _ = sync_parts_usage_to_cloud(payload)
                 else:
                     ok = True
 

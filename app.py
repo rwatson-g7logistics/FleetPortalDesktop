@@ -200,6 +200,7 @@ class FleetPortalApp(QMainWindow):
         self.cost_center_view = CostCenterView(self.db)
         self.inventory_view = InventoryView(self.db)
         self.inventory_view.inventory_updated.connect(self.trigger_upstream_push)
+        self.inventory_view.inventory_updated.connect(self.cost_center_view.refresh_data)
         self.document_center_view = DocumentCenterView()
 
         self.content_stack.addWidget(self.fleet_view)

@@ -2,37 +2,39 @@
 views/vehicle_profile.py
 ------------------------
 Detailed profile view for a specific fleet unit. Displays full specifications,
-live compliance status, dynamic PM intervals, and localized service logs.
-Includes one-click document viewers, unit QR printing, and retirement auditing.
+live compliance status, dynamic PM intervals, combined Shop + In-House Parts spend,
+and tabbed maintenance/parts history. Includes one-click document viewers, unit QR
+printing, and retirement auditing.
 """
+
+from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List
 
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QFrame, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView,
-    QDialog, QFormLayout, QLineEdit, QComboBox, QMessageBox, QSpinBox,
-    QFileDialog, QScrollArea
-)
 from PySide6.QtCore import Qt, Signal, QUrl
-from PySide6.QtGui import QFont, QColor, QDesktopServices
+from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
+)
 
-from db_manager import DatabaseManager
-from utils.platform_helper import get_default_font_family, get_app_data_directory
-from utils.date_picker import DatePickerEdit
-from utils.pave import generate_pave_pdf
-from utils.provider_sop import get_sop_for_provider
-from utils.qr_helper import export_grid_to_pdf, clean_vin
-from utils.rental_lifecycle import evaluate_rental_compliance
-from utils.profile_card_builder import build_specs_card, build_telemetry_card
-from utils.spell_checker import SpellCheckTextEdit
-from utils.fuel_card_manager import FuelCardDialog
-from cloud_sync import upload_file_to_drive_sync, retire_unit_cloud
+from cloud_sync import retire_unit_cloud, upload_file_to_drive_sync
 from config import SUBFOLDER_PAVE
-
+from utils.date_picker import DatePickerEdit
+from utils.fuel_card_manager import FuelCardDialog
+from utils.pave import generate_pave_pdf
+from utils.platform_helper import get_app_data_directory, get_default_font_family
+from utils.profile_card_builder import build_specs_card, build_telemetry_card
+from utils.qr_helper import clean_vin, export_grid_to_pdf
+from utils.spell_checker import SpellCheckTextEdit
 from views.maintenance_table import MaintenanceHistoryWidget
+from views.unit_parts_table import UnitPartsHistoryWidget, get_unit_spend_totals
+
+if TYPE_CHECKING:
+    from db_manager import DatabaseManager
 
 
 class RetireUnitDialog(QDialog):
@@ -44,25 +46,22 @@ class RetireUnitDialog(QDialog):
         self.retire_payload: dict = {}
         self.pave_source_path: str = ""
 
-        uid = str(self.v_data.get('vehicle_id', ''))
+        uid = str(self.v_data.get("vehicle_id", ""))
         self.setWindowTitle(f"Retire Vehicle — {uid}")
-        self.setFixedSize(540, 640)
+        self.setFixedSize(540, 660)
         self.setStyleSheet("background-color: #1E1E2E; color: #CDD6F4;")
         self.init_ui()
-
-        self.txt_notes = SpellCheckTextEdit()
-        self.txt_notes.setPlaceholderText("Disposition details, insurance claim #, etc.")
 
     def init_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(14)
 
-        uid = str(self.v_data.get('vehicle_id', ''))
-        display_num = str(self.v_data.get('unit_id') or uid.split('_')[-1])
-        prov = str(self.v_data.get('provider', 'N/A'))
+        uid = str(self.v_data.get("vehicle_id", ""))
+        display_num = str(self.v_data.get("unit_id") or uid.split("_")[-1])
+        prov = str(self.v_data.get("provider", "N/A"))
         spec = f"{self.v_data.get('make', '')} {self.v_data.get('model', '')}".strip() or "N/A"
-        vin = str(self.v_data.get('vin', 'N/A'))
+        vin = str(self.v_data.get("vin", "N/A"))
 
         lbl_warning = QLabel(
             f"⚠️ <b>Retiring Unit: {display_num} ({spec})</b><br>"
@@ -81,7 +80,7 @@ class RetireUnitDialog(QDialog):
         self.txt_date = DatePickerEdit(placeholder="YYYY-MM-DD", date_format="yyyy-MM-dd", default_today=True)
 
         # 2. Final Recorded Mileage
-        raw_mil = str(self.v_data.get('mileage', 0)).replace(',', '').split('.')[0]
+        raw_mil = str(self.v_data.get("mileage", 0)).replace(",", "").split(".")[0]
         cur_mil = int(raw_mil) if raw_mil.isdigit() else 0
         self.spin_final_mileage = QSpinBox()
         self.spin_final_mileage.setRange(0, 1000000)
@@ -95,11 +94,12 @@ class RetireUnitDialog(QDialog):
             "Engine / Transmission Failure",
             "High Mileage / Wear",
             "Sold",
-            "Other"
+            "Other",
         ])
 
-        # 4. Notes
-        self.txt_notes = QLineEdit()
+        # 4. Notes (mounted directly in form layout so toPlainText() captures user input)
+        self.txt_notes = SpellCheckTextEdit()
+        self.txt_notes.setFixedHeight(68)
         self.txt_notes.setPlaceholderText("Disposition details, insurance claim #, etc.")
 
         # 5. Camera Uninstalled Status
@@ -129,7 +129,6 @@ class RetireUnitDialog(QDialog):
         self.txt_sig = QLineEdit()
         self.txt_sig.setPlaceholderText("Type Full Name to Sign")
 
-        # Stylesheet application
         combo_style = """
             QComboBox {
                 background-color: #313244;
@@ -218,8 +217,8 @@ class RetireUnitDialog(QDialog):
             QMessageBox.warning(self, "Signature Required", "You must provide a digital signature to retire this unit.")
             return
 
-        uid = str(self.v_data.get('vehicle_id', ''))
-        raw_uid = str(self.v_data.get('unit_id') or uid.split('_')[-1])
+        uid = str(self.v_data.get("vehicle_id", ""))
+        raw_uid = str(self.v_data.get("unit_id") or uid.split("_")[-1])
         pave_cloud_link = ""
 
         if self.pave_source_path:
@@ -234,35 +233,35 @@ class RetireUnitDialog(QDialog):
                 local_pave_pdf = generate_pave_pdf(
                     unit_id=raw_uid,
                     source_image_path=self.pave_source_path,
-                    output_dir=paves_dir
+                    output_dir=paves_dir,
                 )
 
             if local_pave_pdf and os.path.exists(local_pave_pdf):
                 pave_ok, pave_url, _ = upload_file_to_drive_sync(
                     local_filepath=local_pave_pdf,
                     drive_filename=pave_dest_name,
-                    subfolder_name=SUBFOLDER_PAVE
+                    subfolder_name=SUBFOLDER_PAVE,
                 )
                 if pave_ok:
                     pave_cloud_link = pave_url
 
         self.retire_payload = {
-            'vehicle_id': uid,
-            'unit_id': raw_uid,
-            'provider': self.v_data.get('provider', ''),
-            'make': self.v_data.get('make', ''),
-            'model': self.v_data.get('model', ''),
-            'year': self.v_data.get('year', ''),
-            'vin': self.v_data.get('vin', ''),
-            'plate': self.v_data.get('plate', ''),
-            'state': self.v_data.get('state', ''),
-            'mileage': self.spin_final_mileage.value(),
-            'retired_date': self.txt_date.text().strip(),
-            'reason': self.cmb_reason.currentText().strip(),
-            'notes': self.txt_notes.toPlainText().strip(),
-            'camera_uninstalled': self.cmb_cam_uninstalled.currentText().strip(),
-            'signature': sig,
-            'pave_link': pave_cloud_link
+            "vehicle_id": uid,
+            "unit_id": raw_uid,
+            "provider": self.v_data.get("provider", ""),
+            "make": self.v_data.get("make", ""),
+            "model": self.v_data.get("model", ""),
+            "year": self.v_data.get("year", ""),
+            "vin": self.v_data.get("vin", ""),
+            "plate": self.v_data.get("plate", ""),
+            "state": self.v_data.get("state", ""),
+            "mileage": self.spin_final_mileage.value(),
+            "retired_date": self.txt_date.text().strip(),
+            "reason": self.cmb_reason.currentText().strip(),
+            "notes": self.txt_notes.toPlainText().strip(),
+            "camera_uninstalled": self.cmb_cam_uninstalled.currentText().strip(),
+            "signature": sig,
+            "pave_link": pave_cloud_link,
         }
         self.accept()
 
@@ -279,20 +278,21 @@ class VehicleProfileView(QWidget):
         self.vehicle_id = str(vehicle_id)
         self.vehicle_data: Dict[Any, Any] = {}
         self.service_history: List[Dict[str, Any]] = []
+        self.unit_spend: Dict[str, Any] = {}
 
         self.load_data()
         self.init_ui()
 
     def load_data(self) -> None:
-        """Fetches vehicle record handling compound slugs and numeric fallbacks."""
+        """Fetches vehicle record, recent service logs, and combined Shop + Parts spend."""
         with self.db.get_connection() as conn:
             cursor = conn.cursor()
-            
-            clean_num = self.vehicle_id.split('_')[-1].lstrip('0') or self.vehicle_id
+
+            clean_num = self.vehicle_id.split("_")[-1].lstrip("0") or self.vehicle_id
             cursor.execute("""
-                SELECT * FROM master_vehicles 
-                WHERE vehicle_id = ? 
-                   OR vehicle_id = ? 
+                SELECT * FROM master_vehicles
+                WHERE vehicle_id = ?
+                   OR vehicle_id = ?
                    OR vehicle_id LIKE ?
             """, (self.vehicle_id, clean_num, f"%_{clean_num}"))
             row = cursor.fetchone()
@@ -302,8 +302,8 @@ class VehicleProfileView(QWidget):
             else:
                 df = self.db.get_all_vehicles()
                 match = df[
-                    (df['vehicle_id'].astype(str) == self.vehicle_id) |
-                    (df['vehicle_id'].astype(str).str.endswith(f"_{clean_num}"))
+                    (df["vehicle_id"].astype(str) == self.vehicle_id) |
+                    (df["vehicle_id"].astype(str).str.endswith(f"_{clean_num}"))
                 ]
                 if not match.empty:
                     self.vehicle_data = {str(k): v for k, v in match.iloc[0].items()}
@@ -313,22 +313,24 @@ class VehicleProfileView(QWidget):
                         "unit_id": clean_num,
                         "provider": "Unknown",
                         "make": "Unknown",
-                        "status": "Active"
+                        "status": "Active",
                     }
 
             cursor.execute("""
-                SELECT date, service_type, mileage, vendor, cost 
-                FROM service_logs 
+                SELECT date, service_type, mileage, vendor, cost
+                FROM service_logs
                 WHERE vehicle_id = ? OR vehicle_id = ?
                 ORDER BY id DESC LIMIT 20
             """, (self.vehicle_id, clean_num))
             self.service_history = [dict(r) for r in cursor.fetchall()]
 
+        self.unit_spend = get_unit_spend_totals(self.db, self.vehicle_id)
+
     def init_ui(self) -> None:
-        """Constructs layout, specifications, compliance cards, and service tables."""
+        """Constructs layout, specifications, compliance cards, spend pills, and tabbed history."""
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(24, 20, 24, 20)
-        main_layout.setSpacing(16)
+        main_layout.setSpacing(14)
 
         # --- 1. HEADER BAR & CONTROLS ---
         header_layout = QHBoxLayout()
@@ -342,8 +344,8 @@ class VehicleProfileView(QWidget):
 
         header_layout.addSpacing(14)
 
-        display_num = str(self.vehicle_data.get('unit_id') or self.vehicle_id.split('_')[-1])
-        prov = str(self.vehicle_data.get('provider', 'Fleet'))
+        display_num = str(self.vehicle_data.get("unit_id") or self.vehicle_id.split("_")[-1])
+        prov = str(self.vehicle_data.get("provider", "Fleet"))
         lbl_title = QLabel(f"Unit Profile: {display_num}")
         lbl_title.setFont(QFont(get_default_font_family(), 18, QFont.Weight.Bold))
         lbl_title.setStyleSheet("color: #CDD6F4;")
@@ -355,7 +357,6 @@ class VehicleProfileView(QWidget):
 
         header_layout.addStretch()
 
-        # One-Click QR Label Button
         btn_qr = QPushButton("🖨️ Unit QR")
         btn_qr.setFixedHeight(35)
         btn_qr.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -363,8 +364,7 @@ class VehicleProfileView(QWidget):
         btn_qr.clicked.connect(self.print_single_qr)
         header_layout.addWidget(btn_qr)
 
-        # Fuel Card Assignment & Replacement Button
-        cur_card = str(self.vehicle_data.get('fuel_card_number', '') or '').strip()
+        cur_card = str(self.vehicle_data.get("fuel_card_number", "") or "").strip()
         btn_fuel_label = f"⛽ Card: {cur_card}" if cur_card else "⛽ Assign Fuel Card"
         self.btn_fuel = QPushButton(btn_fuel_label)
         self.btn_fuel.setFixedHeight(35)
@@ -376,8 +376,7 @@ class VehicleProfileView(QWidget):
         self.btn_fuel.clicked.connect(self.open_fuel_card_dialog)
         header_layout.addWidget(self.btn_fuel)
 
-        # One-Click PAVE Document Viewer (If Attached)
-        pave_url = str(self.vehicle_data.get('pave_insp', '')).strip()
+        pave_url = str(self.vehicle_data.get("pave_insp", "")).strip()
         if pave_url.startswith("http"):
             btn_pave = QPushButton("📄 View PAVE")
             btn_pave.setFixedHeight(35)
@@ -386,7 +385,6 @@ class VehicleProfileView(QWidget):
             btn_pave.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(pave_url)))
             header_layout.addWidget(btn_pave)
 
-        # Log Service Button
         btn_service = QPushButton("🛠️ Log Service")
         btn_service.setFixedHeight(35)
         btn_service.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -394,17 +392,16 @@ class VehicleProfileView(QWidget):
         btn_service.clicked.connect(lambda: self.log_service_requested.emit(self.vehicle_data))
         header_layout.addWidget(btn_service)
 
-        # Retire Unit Button
         self.btn_retire = QPushButton("🚫 Retire Unit")
         self.btn_retire.setFixedHeight(35)
         self.btn_retire.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_retire.setStyleSheet("""
             QPushButton {
-                background-color: #313244; 
-                color: #F38BA8; 
-                border: 1px solid #F38BA8; 
-                font-weight: bold; 
-                border-radius: 6px; 
+                background-color: #313244;
+                color: #F38BA8;
+                border: 1px solid #F38BA8;
+                font-weight: bold;
+                border-radius: 6px;
                 padding: 0 16px;
             }
             QPushButton:hover {
@@ -421,7 +418,6 @@ class VehicleProfileView(QWidget):
         cards_layout = QHBoxLayout()
         cards_layout.setSpacing(16)
 
-        # Assemble specifications and operational telemetry cards via profile_card_builder
         card_specs = build_specs_card(self.vehicle_data)
         card_status = build_telemetry_card(self.vehicle_data, self.db)
 
@@ -429,60 +425,106 @@ class VehicleProfileView(QWidget):
         cards_layout.addWidget(card_status, stretch=1)
         main_layout.addLayout(cards_layout)
 
-        # --- 3. UNIFIED INTERACTIVE MAINTENANCE TABLE ---
-        lbl_history = QLabel("Maintenance History (Double-click any record to open Report/Slip)")
+        # --- 3. UNIT SPEND SUMMARY BAR ---
+        spend_row = QHBoxLayout()
+        lbl_history = QLabel("Unit History (Double-click any maintenance row to open Report/Slip)")
         lbl_history.setFont(QFont(get_default_font_family(), 12, QFont.Weight.Bold))
-        lbl_history.setStyleSheet("color: #89B4FA; margin-top: 6px;")
-        main_layout.addWidget(lbl_history)
+        lbl_history.setStyleSheet("color: #89B4FA;")
+        spend_row.addWidget(lbl_history)
+        spend_row.addStretch()
+
+        self.lbl_shop_spend = QLabel()
+        self.lbl_shop_spend.setFont(QFont(get_default_font_family(), 10, QFont.Weight.Bold))
+        self.lbl_shop_spend.setStyleSheet("color: #89DCEB; background-color: #1E1E2E; padding: 6px 12px; border-radius: 6px;")
+
+        self.lbl_parts_spend = QLabel()
+        self.lbl_parts_spend.setFont(QFont(get_default_font_family(), 10, QFont.Weight.Bold))
+        self.lbl_parts_spend.setStyleSheet("color: #FAB387; background-color: #1E1E2E; padding: 6px 12px; border-radius: 6px;")
+
+        self.lbl_total_spend = QLabel()
+        self.lbl_total_spend.setFont(QFont(get_default_font_family(), 11, QFont.Weight.Bold))
+        self.lbl_total_spend.setStyleSheet("color: #A6E3A1; background-color: #1E1E2E; padding: 6px 14px; border-radius: 6px;")
+
+        spend_row.addWidget(self.lbl_shop_spend)
+        spend_row.addWidget(self.lbl_parts_spend)
+        spend_row.addWidget(self.lbl_total_spend)
+        main_layout.addLayout(spend_row)
+
+        # --- 4. TABBED MAINTENANCE & IN-HOUSE PARTS HISTORY ---
+        self.history_tabs = QTabWidget()
+        self.history_tabs.setStyleSheet("""
+            QTabWidget::pane { border: 1px solid #313244; border-radius: 6px; background-color: #1E1E2E; }
+            QTabBar::tab {
+                background-color: #181825; color: #A6ADC8; padding: 7px 16px;
+                border-top-left-radius: 6px; border-top-right-radius: 6px;
+            }
+            QTabBar::tab:selected { background-color: #313244; color: #89B4FA; font-weight: bold; }
+        """)
 
         self.history_widget = MaintenanceHistoryWidget(self.db, self.vehicle_id, parent=self)
-        main_layout.addWidget(self.history_widget, stretch=1)
+        self.parts_widget = UnitPartsHistoryWidget(self.db, self.vehicle_id, parent=self)
+
+        self.history_tabs.addTab(self.history_widget, "🔧 Maintenance History")
+        self.history_tabs.addTab(self.parts_widget, "📦 In-House Parts Used")
+        main_layout.addWidget(self.history_tabs, stretch=1)
+
+        self._apply_spend_labels(self.unit_spend)
+
+    def _apply_spend_labels(self, spend: Dict[str, Any]) -> None:
+        self.lbl_shop_spend.setText(f"Shop: ${spend.get('shop_spend', 0.0):,.2f}")
+        self.lbl_parts_spend.setText(f"Parts: ${spend.get('parts_spend', 0.0):,.2f}")
+        self.lbl_total_spend.setText(f"Total Unit Spend: ${spend.get('total_spend', 0.0):,.2f}")
+        self.history_tabs.setTabText(0, f"🔧 Maintenance History ({spend.get('service_count', 0)})")
+        self.history_tabs.setTabText(1, f"📦 In-House Parts Used ({spend.get('parts_count', 0)})")
+
+    def refresh_spend(self) -> None:
+        """Refreshes maintenance history, parts table, and unit spend pills."""
+        self.history_widget.refresh()
+        summary = self.parts_widget.refresh()
+        self.unit_spend = summary
+        self._apply_spend_labels(summary)
 
     def open_fuel_card_dialog(self) -> None:
-     """Opens the Fuel Card assignment/replacement modal and refreshes the button badge."""
-     dialog = FuelCardDialog(self.db, self.vehicle_data, parent=self)
-     if dialog.exec() == QDialog.DialogCode.Accepted:
-         self.load_data()
-         cur_card = str(self.vehicle_data.get('fuel_card_number', '') or '').strip()
-         self.btn_fuel.setText(f"⛽ Card: {cur_card}" if cur_card else "⛽ Assign Fuel Card")
-    
+        """Opens the Fuel Card assignment/replacement modal and refreshes the button badge."""
+        dialog = FuelCardDialog(self.db, self.vehicle_data, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.load_data()
+            cur_card = str(self.vehicle_data.get("fuel_card_number", "") or "").strip()
+            self.btn_fuel.setText(f"⛽ Card: {cur_card}" if cur_card else "⛽ Assign Fuel Card")
+
     def print_single_qr(self) -> None:
         """Generates and exports an isolated QR label for this specific vehicle."""
-        vin = clean_vin(str(self.vehicle_data.get('vin', '')))
-        uid = str(self.vehicle_data.get('unit_id') or self.vehicle_id.split('_')[-1])
+        vin = clean_vin(str(self.vehicle_data.get("vin", "")))
+        uid = str(self.vehicle_data.get("unit_id") or self.vehicle_id.split("_")[-1])
         if not vin:
             QMessageBox.warning(self, "QR Generation", "No valid VIN on record for this unit.")
             return
 
         filename = f"QR_Label_{uid}.pdf"
         export_grid_to_pdf([{"vehicle_id": uid, "vin": vin}], filename, parent_widget=self)
-        QMessageBox.information(self, "QR Generated", f"✅ QR Label saved to FPD / QR Codes\nFile: {filename}")
 
     def handle_retire_unit(self) -> None:
         """Executes the retirement flow and returns to the fleet grid."""
         dialog = RetireUnitDialog(self.vehicle_data, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            unit_id = str(self.vehicle_data.get('vehicle_id') or self.vehicle_id)
+            unit_id = str(self.vehicle_data.get("vehicle_id") or self.vehicle_id)
 
-            # 1. Cloud Move to FPD_Retired_Sheet
             cloud_ok, err = retire_unit_cloud(unit_id, dialog.retire_payload)
             if not cloud_ok:
                 print(f"\n[RETIREMENT WARNING] Cloud archive issue for {unit_id}: {err}")
                 QMessageBox.critical(
-                    self, 
-                    "Cloud Sync Incomplete", 
-                    f"⚠️ Google Sheets Sync Warning for Unit {unit_id}:\n\n{err}\n\nLocal record will now be purged."
+                    self,
+                    "Cloud Sync Incomplete",
+                    f"⚠️ Google Sheets Sync Warning for Unit {unit_id}:\n\n{err}\n\nLocal record will now be purged.",
                 )
 
-            # 2. Local Purge
             self.db.retire_vehicle(unit_id)
 
             if cloud_ok:
                 QMessageBox.information(
                     self,
                     "Unit Retired",
-                    f"✅ Unit {unit_id} has been successfully retired.\nArchived to FPD_Retired_Sheet in Google Drive."
+                    f"✅ Unit {unit_id} has been successfully retired.\nArchived to FPD_Retired_Sheet in Google Drive.",
                 )
 
-            # Signal return to Fleet Command view
             self.back_requested.emit()

@@ -67,6 +67,7 @@ class DatabaseManager:
                     return_date TEXT
                 )
             """)
+            self._ensure_master_vehicles_schema(cursor)
 
             # --- 2. SERVICE LOGS TABLE DEFINITION ---
             cursor.execute("""
@@ -150,6 +151,27 @@ class DatabaseManager:
                     min_threshold INTEGER DEFAULT 2,
                     reorder_link TEXT,
                     notes TEXT
+                )
+            """)
+
+            cursor.execute("PRAGMA table_info(inventory)")
+            inv_cols = {row[1] for row in cursor.fetchall()}
+            if "unit_cost" not in inv_cols:
+                cursor.execute("ALTER TABLE inventory ADD COLUMN unit_cost REAL DEFAULT 0.0")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS inventory_usage_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    vehicle_id TEXT DEFAULT '',
+                    item_name TEXT NOT NULL,
+                    qty_used INTEGER NOT NULL DEFAULT 1,
+                    unit_cost REAL NOT NULL DEFAULT 0.0,
+                    total_cost REAL NOT NULL DEFAULT 0.0,
+                    source_type TEXT DEFAULT 'Service Deduction',
+                    invoice_num TEXT DEFAULT '',
+                    notes TEXT DEFAULT ''
                 )
             """)
 
@@ -1224,16 +1246,26 @@ class DatabaseManager:
         category: str = "General",
         reorder_link: str = "",
         notes: str = "",
+        unit_cost: float = 0.0,
     ) -> None:
         """Re-inserts or restores an inventory row during an Admin Revert."""
         with self.get_connection() as conn:
             conn.execute("""
-                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes, unit_cost)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_name) DO UPDATE SET
                     quantity = excluded.quantity,
-                    min_threshold = excluded.min_threshold
-            """, (item_name.strip(), category, int(quantity), int(min_threshold), reorder_link, notes))
+                    min_threshold = excluded.min_threshold,
+                    unit_cost = excluded.unit_cost
+            """, (
+                item_name.strip(),
+                category,
+                int(quantity),
+                int(min_threshold),
+                reorder_link,
+                notes,
+                float(unit_cost or 0.0),
+            ))
             conn.commit()
 
     def restore_sop_from_summary(self, provider_name: str, old_summary: str) -> bool:
@@ -1295,29 +1327,248 @@ class DatabaseManager:
 
         self._emit_audit("", f"Inventory: {item_name}", "quantity", old_qty, new_qty, action_type="INVENTORY")
 
+    def add_inventory_item(self, item_data: Dict[str, Any]) -> None:
+        """Inserts a new inventory SKU with unit_cost and logs an INVENTORY audit entry."""
+        clean_name = str(item_data.get("item_name", "")).strip()
+        qty = int(item_data.get("quantity", 0) or 0)
+        min_t = int(item_data.get("min_threshold", 2) or 2)
+        unit_cost = float(item_data.get("unit_cost", 0.0) or 0.0)
+
+        with self.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO inventory (item_name, category, quantity, min_threshold, reorder_link, notes, unit_cost)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                clean_name,
+                str(item_data.get("category", "General")).strip(),
+                qty,
+                min_t,
+                str(item_data.get("reorder_link", "")).strip(),
+                str(item_data.get("notes", "")).strip(),
+                unit_cost,
+            ))
+            conn.commit()
+
+        new_summary = f"{clean_name} (Qty: {qty}, Min: {min_t}, Cost: ${unit_cost:.2f})"
+        self._emit_audit("", f"Inventory: {clean_name}", "inventory_item", "", new_summary, action_type="INVENTORY")
+
     def update_inventory_item(self, item_data: Dict[str, Any]) -> None:
         old_summary = ""
+        unit_cost = float(item_data.get("unit_cost", 0.0) or 0.0)
         with self.get_connection() as conn:
             cursor = conn.cursor()
             row = cursor.execute("SELECT * FROM inventory WHERE id = ?", (item_data["id"],)).fetchone()
             if row:
-                old_summary = f"{row['item_name']} (Qty: {row['quantity']}, Min: {row['min_threshold']})"
+                old_cost = float(row["unit_cost"] or 0.0) if "unit_cost" in row.keys() else 0.0
+                old_summary = (
+                    f"{row['item_name']} (Qty: {row['quantity']}, Min: {row['min_threshold']}, "
+                    f"Cost: ${old_cost:.2f})"
+                )
             cursor.execute("""
                 UPDATE inventory SET
                     item_name = ?, category = ?, quantity = ?,
-                    min_threshold = ?, reorder_link = ?, notes = ?
+                    min_threshold = ?, reorder_link = ?, notes = ?, unit_cost = ?
                 WHERE id = ?
             """, (
                 item_data['item_name'], item_data['category'], item_data['quantity'],
                 item_data['min_threshold'], item_data['reorder_link'],
-                item_data['notes'], item_data['id']
+                item_data['notes'], unit_cost, item_data['id']
             ))
             conn.commit()
 
-        new_summary = f"{item_data['item_name']} (Qty: {item_data['quantity']}, Min: {item_data['min_threshold']})"
+        new_summary = (
+            f"{item_data['item_name']} (Qty: {item_data['quantity']}, "
+            f"Min: {item_data['min_threshold']}, Cost: ${unit_cost:.2f})"
+        )
         self._emit_audit(
             "", f"Inventory: {item_data['item_name']}", "inventory_item", old_summary, new_summary, action_type="INVENTORY"
         )
+
+    def _record_parts_usage_row(
+        self,
+        cursor: sqlite3.Cursor,
+        vehicle_id: str,
+        item_name: str,
+        qty_used: int,
+        unit_cost: float,
+        source_type: str,
+        usage_date: str = "",
+        invoice_num: str = "",
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        """Inserts a row into inventory_usage_logs within an open cursor and returns its cloud payload."""
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        dt_str = (usage_date or ts[:10]).strip()
+        total_cost = round(int(qty_used) * float(unit_cost or 0.0), 2)
+        payload = {
+            "timestamp": ts,
+            "date": dt_str,
+            "vehicle_id": str(vehicle_id or "").strip(),
+            "item_name": str(item_name).strip(),
+            "qty_used": int(qty_used),
+            "unit_cost": round(float(unit_cost or 0.0), 2),
+            "total_cost": total_cost,
+            "source_type": str(source_type or "In-House Issue").strip(),
+            "invoice_num": str(invoice_num or "").strip(),
+            "notes": str(notes or "").strip(),
+        }
+        cursor.execute("""
+            INSERT INTO inventory_usage_logs (
+                timestamp, date, vehicle_id, item_name, qty_used,
+                unit_cost, total_cost, source_type, invoice_num, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            payload["timestamp"], payload["date"], payload["vehicle_id"],
+            payload["item_name"], payload["qty_used"], payload["unit_cost"],
+            payload["total_cost"], payload["source_type"], payload["invoice_num"],
+            payload["notes"],
+        ))
+        return payload
+
+    def issue_inventory_to_unit(
+        self,
+        item_id: int,
+        vehicle_id: str,
+        qty_used: int,
+        notes: str = "",
+        usage_date: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Deducts stock for a manually issued shop part, logs cost against vehicle_id,
+        emits an INVENTORY audit entry, and queues LOG_PARTS_USAGE for cloud sync.
+        """
+        if qty_used <= 0:
+            return None
+
+        payload: Optional[Dict[str, Any]] = None
+        item_name = ""
+        cur_qty = 0
+        new_qty = 0
+        unit_label = vehicle_id
+
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT id, item_name, quantity, unit_cost FROM inventory WHERE id = ?", (int(item_id),)
+            ).fetchone()
+            if not row:
+                return None
+
+            item_name = str(row["item_name"])
+            cur_qty = int(row["quantity"] or 0)
+            unit_cost = float(row["unit_cost"] or 0.0)
+            actual_qty = min(cur_qty, int(qty_used))
+            if actual_qty <= 0:
+                return None
+
+            new_qty = max(0, cur_qty - actual_qty)
+            unit_label = self._get_unit_label(cursor, vehicle_id) if vehicle_id else "General Shop"
+            cursor.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_qty, int(item_id)))
+            payload = self._record_parts_usage_row(
+                cursor=cursor,
+                vehicle_id=vehicle_id,
+                item_name=item_name,
+                qty_used=actual_qty,
+                unit_cost=unit_cost,
+                source_type="Manual Shop Issue",
+                usage_date=usage_date,
+                invoice_num="STOCK",
+                notes=notes,
+            )
+            conn.commit()
+
+        if payload:
+            self._emit_audit(
+                vehicle_id,
+                f"Inventory: {item_name}",
+                "quantity",
+                cur_qty,
+                new_qty,
+                action_type="INVENTORY",
+            )
+            self.enqueue_mutation("LOG_PARTS_USAGE", vehicle_id or item_name, payload)
+        return payload
+
+    def get_parts_usage_logs(self, vehicle_id: str = "") -> List[Dict[str, Any]]:
+        """Returns internal inventory consumption records (optionally scoped to one vehicle_id)."""
+        with self.get_connection() as conn:
+            if vehicle_id:
+                rows = conn.execute(
+                    "SELECT * FROM inventory_usage_logs WHERE vehicle_id = ? ORDER BY date DESC, id DESC",
+                    (vehicle_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM inventory_usage_logs ORDER BY date DESC, id DESC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def hydrate_parts_usage_logs_from_cloud(self, records: List[Dict[str, Any]]) -> int:
+        """Inserts missing FPD_Parts_Usage_Log rows into SQLite without re-queuing upstream."""
+        if not records:
+            return 0
+
+        def _to_int(val: Any, default: int = 0) -> int:
+            try:
+                return int(float(str(val).replace(",", "").strip())) if str(val).strip() not in ("", "None", "nan") else default
+            except (ValueError, TypeError):
+                return default
+
+        def _to_float(val: Any, default: float = 0.0) -> float:
+            try:
+                return float(str(val).replace("$", "").replace(",", "").strip()) if str(val).strip() not in ("", "None", "nan") else default
+            except (ValueError, TypeError):
+                return default
+
+        inserted = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            existing_keys = {
+                (
+                    str(r["timestamp"] or "").strip(),
+                    str(r["vehicle_id"] or "").strip(),
+                    str(r["item_name"] or "").strip(),
+                    int(r["qty_used"] or 0),
+                    str(r["source_type"] or "").strip(),
+                    str(r["invoice_num"] or "").strip(),
+                )
+                for r in cursor.execute(
+                    "SELECT timestamp, vehicle_id, item_name, qty_used, source_type, invoice_num FROM inventory_usage_logs"
+                ).fetchall()
+            }
+
+            for rec in records:
+                ts_val = str(rec.get("Timestamp") or rec.get("timestamp") or "").strip()
+                item_val = str(rec.get("Item_Name") or rec.get("item_name") or "").strip()
+                if not ts_val or not item_val:
+                    continue
+
+                vid_val = str(rec.get("Vehicle_ID") or rec.get("vehicle_id") or "").strip()
+                dt_val = str(rec.get("Date") or rec.get("date") or ts_val[:10]).strip()
+                qty_val = _to_int(rec.get("Qty_Used") if "Qty_Used" in rec else rec.get("qty_used", 0))
+                u_cost = _to_float(rec.get("Unit_Cost") if "Unit_Cost" in rec else rec.get("unit_cost", 0.0))
+                t_cost = _to_float(
+                    rec.get("Total_Cost") if "Total_Cost" in rec else rec.get("total_cost", round(qty_val * u_cost, 2))
+                )
+                src_val = str(rec.get("Source_Type") or rec.get("source_type") or "Service Deduction").strip()
+                inv_val = str(rec.get("Invoice_Num") or rec.get("invoice_num") or "").strip()
+                notes_val = str(rec.get("Notes") or rec.get("notes") or "").strip()
+
+                dedup_key = (ts_val, vid_val, item_val, qty_val, src_val, inv_val)
+                if dedup_key in existing_keys:
+                    continue
+
+                cursor.execute("""
+                    INSERT INTO inventory_usage_logs (
+                        timestamp, date, vehicle_id, item_name, qty_used,
+                        unit_cost, total_cost, source_type, invoice_num, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (ts_val, dt_val, vid_val, item_val, qty_val, u_cost, t_cost, src_val, inv_val, notes_val))
+                existing_keys.add(dedup_key)
+                inserted += 1
+
+            conn.commit()
+        return inserted
 
     def delete_inventory_item(self, item_id: int) -> None:
         deleted_label = f"Item #{item_id}"
@@ -1399,19 +1650,38 @@ class DatabaseManager:
             payload=data
         )
 
-    def auto_deduct_inventory(self, service_types: str, repair_text: str, tire_count: int, vehicle_make: str) -> None:
+    def auto_deduct_inventory(
+        self,
+        service_types: str,
+        repair_text: str,
+        tire_count: int,
+        vehicle_make: str,
+        vehicle_id: str = "",
+        service_date: str = "",
+        invoice_num: str = "",
+    ) -> List[Dict[str, Any]]:
+        """
+        Deducts matching in-house stock for a logged service event, records unit costs
+        in inventory_usage_logs, and emits audit + cloud sync mutations safely post-commit.
+        Returns the list of deducted usage payloads.
+        """
+        deducted_payloads: List[Dict[str, Any]] = []
+        pending_audits: List[tuple] = []
+
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, item_name, quantity FROM inventory")
+            cursor.execute("SELECT id, item_name, quantity, unit_cost FROM inventory")
             items = cursor.fetchall()
 
             for item in items:
                 item_id = item['id']
-                item_name = str(item['item_name']).lower()
-                cur_qty = int(item['quantity'])
+                raw_name = str(item['item_name'])
+                item_name = raw_name.lower()
+                cur_qty = int(item['quantity'] or 0)
+                unit_cost = float(item['unit_cost'] or 0.0)
                 qty_to_deduct = 0
 
-                if "tire" in service_types.lower() or "tire" in item_name:
+                if "tire" in service_types.lower() and "tire" in item_name:
                     if tire_count > 0:
                         if ("transit" in item_name or "235/65" in item_name) and vehicle_make.lower() == "ford":
                             qty_to_deduct = tire_count
@@ -1427,13 +1697,32 @@ class DatabaseManager:
                         qty_to_deduct = 1
 
                 if qty_to_deduct > 0 and cur_qty > 0:
-                    new_q = max(0, cur_qty - qty_to_deduct)
+                    actual_deduct = min(cur_qty, qty_to_deduct)
+                    new_q = max(0, cur_qty - actual_deduct)
                     cursor.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_q, item_id))
-                    self._emit_audit(
-                        "", f"Inventory: {item['item_name']}", "quantity", cur_qty, new_q, action_type="INVENTORY"
+                    payload = self._record_parts_usage_row(
+                        cursor=cursor,
+                        vehicle_id=vehicle_id,
+                        item_name=raw_name,
+                        qty_used=actual_deduct,
+                        unit_cost=unit_cost,
+                        source_type="Service Deduction",
+                        usage_date=service_date,
+                        invoice_num=invoice_num,
+                        notes=f"Auto-deducted via service: {service_types}",
                     )
+                    deducted_payloads.append(payload)
+                    pending_audits.append((raw_name, cur_qty, new_q))
 
             conn.commit()
+
+        # Emit audits & enqueue cloud sync strictly after releasing the SQLite write lock
+        for raw_name, old_q, new_q in pending_audits:
+            self._emit_audit(vehicle_id, f"Inventory: {raw_name}", "quantity", old_q, new_q, action_type="INVENTORY")
+        for payload in deducted_payloads:
+            self.enqueue_mutation("LOG_PARTS_USAGE", vehicle_id or payload["item_name"], payload)
+
+        return deducted_payloads
 
     def export_hive_training_snapshot(self) -> Dict[str, Any]:
         """Direct extraction hook for HIVE agent mirror ingestion."""

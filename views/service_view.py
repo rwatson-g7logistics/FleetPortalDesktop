@@ -469,13 +469,23 @@ class ServiceFormView(QWidget):
         }
         self.db.save_service_record(service_data)
 
-        # 2. Deduct from local inventory
-        self.db.auto_deduct_inventory(
+        # 2. Deduct from local inventory & log consumed part costs against this unit
+        deducted_parts = self.db.auto_deduct_inventory(
             service_types=svc_type_str,
             repair_text=f"{issue} {repair}",
             tire_count=tire_cnt,
-            vehicle_make=v_dict.get('make', '')
+            vehicle_make=v_dict.get('make', ''),
+            vehicle_id=target_vid,
+            service_date=service_data["date"],
+            invoice_num=invoice,
         )
+        deducted_summary = ""
+        if deducted_parts:
+            lines = [
+                f"• {p['item_name']} ×{p['qty_used']} (${p['total_cost']:,.2f})"
+                for p in deducted_parts
+            ]
+            deducted_summary = "\n\nIn-House Parts Deducted (Logged to Cost Center):\n" + "\n".join(lines)
 
         # 3. Compile Single-Source PDF Report (Summary + Telemetry + Merged Invoices/Photos)
         report_dir = get_app_data_directory() / "Archived_Reports"
@@ -506,7 +516,7 @@ class ServiceFormView(QWidget):
                 f"✅ Commercial service record saved & uploaded!\n\n"
                 f"File: {pdf_filename}\n"
                 f"Drive Folder: Unit Records / {target_vid} / Service / ShopRepairs\n"
-                f"Link: {drive_link}"
+                f"Link: {drive_link}{deducted_summary}"
             )
         else:
             QMessageBox.warning(
